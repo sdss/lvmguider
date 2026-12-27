@@ -28,6 +28,7 @@ from lvmguider.maskbits import GuiderStatus
 from lvmguider.tools import (
     dataframe_to_database,
     elapsed_time,
+    get_stagger_delay,
     header_from_model,
     run_in_executor,
     update_fits,
@@ -77,6 +78,12 @@ class Cameras:
         focus_position = await self._get_focus_position(command)
 
         next_seqno = self.get_next_seqno()
+
+        # Wait so that this telescope does not read out at the same time as the others.
+        delay = get_stagger_delay(self.telescope, exposure_time)
+        if delay > 0:
+            command.debug(f"Delaying exposure by {delay:.2f} s to stagger readouts.")
+            await asyncio.sleep(delay)
 
         command.debug(f"Taking agcam exposure {self.telescope}-{next_seqno}.")
         cmd = await command.send_command(

@@ -2,6 +2,10 @@
 
 ## Next release
 
+### ✨ Improved
+
+* [#39](https://github.com/sdss/lvmguider/pull/39): Stagger the exposures of the telescopes so that their cameras do not read out at the same time, which makes them more likely to drop off the network. This can be configured or disabled in the `exposure_stagger` section of the configuration.
+
 ### ⚙️ Engineering
 
 * Update configuration for Ruff and ty and reformat files.
