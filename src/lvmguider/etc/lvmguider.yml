@@ -29,6 +29,17 @@ apply_guider_corrections: true
 xz_full_frame: [2500.0, 1000.0]
 xz_ag_frame: [800.0, 550.0]
 
+# Delays the exposures so that each telescope finishes exposing in a different slot.
+# Slots are offsets, in seconds, in a period that repeats continuously.
+exposure_stagger:
+  enabled: true
+  period: 2.0
+  slots:
+    sci: 0.0
+    skye: 0.5
+    skyw: 1.0
+    spec: 1.5
+
 astrometrynet:
   pixel_scale_lo: 0.9
   pixel_scale_hi: 1.1

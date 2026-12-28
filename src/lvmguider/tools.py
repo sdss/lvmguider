@@ -810,6 +810,48 @@ def get_raw_extension(file: AnyPath | fits.HDUList):
         return hdul[0]
 
 
+def get_stagger_delay(
+    telescope: str,
+    exposure_time: float,
+    now: float | None = None,
+) -> float:
+    """Returns how long to wait before exposing to stagger the camera readouts.
+
+    The AG cameras are more likely to drop off the network when several telescopes
+    read out at the same time. To prevent that, each telescope is assigned a slot, an
+    offset in a period that repeats continuously, and the start of the exposure is
+    delayed so that it ends in that slot. Since the slots are defined with respect to
+    the system time, the guiders do not need to communicate with each other, but
+    their clocks must be synchronised.
+
+    Parameters
+    ----------
+    telescope
+        The telescope that is going to expose.
+    exposure_time
+        The exposure time, in seconds.
+    now
+        The current UNIX time. If not provided, uses the system time.
+
+    Returns
+    -------
+    delay
+        The time to wait, in seconds. Always smaller than the period. Zero if the
+        stagger is disabled or the telescope does not have a slot.
+
+    """
+
+    stagger = config["exposure_stagger"]
+    slot = stagger["slots"].get(telescope, None)
+
+    if not stagger["enabled"] or slot is None:
+        return 0.0
+
+    now = time() if now is None else now
+
+    return (slot - (now + exposure_time)) % stagger["period"]
+
+
 async def wait_until_cameras_are_idle(
     command: GuiderCommand,
     timeout: float | None = 30.0,
