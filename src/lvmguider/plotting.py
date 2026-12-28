@@ -19,6 +19,7 @@ import matplotlib.pyplot as plt
 import matplotlib.text
 import matplotlib.transforms as mtransforms
 import numpy
+import polars
 import seaborn
 from matplotlib.axes import Axes
 from matplotlib.transforms import Bbox
@@ -27,7 +28,6 @@ from lvmguider import config
 
 
 if TYPE_CHECKING:
-    import pandas
     from matplotlib.figure import Figure
 
     from lvmguider.dataclasses import CoAdd_CameraSolution, GlobalSolution
@@ -231,7 +231,7 @@ def plot_position_angle(
 
     # Plot top panels with the East and West camera PA and PA error.
     for camera_solution in solution.coadd_solutions:
-        if camera_solution.frames is None or len(camera_solution.frames) == 0:
+        if len(camera_solution.frames) == 0:
             continue
 
         camera = camera_solution.camera
@@ -240,9 +240,9 @@ def plot_position_angle(
         reprocessed = camera_solution.frames[0].reprocessed
 
         if not reprocessed:
-            frame_data = frame_data.loc[frame_data.wcs_mode == "gaia"]
+            frame_data = frame_data.filter(polars.col("wcs_mode") == "gaia")
 
-        if len(frame_data.pa.dropna()) < 2:
+        if frame_data["pa"].count() < 2:
             continue
 
         # Unhide plot.
@@ -277,9 +277,9 @@ def plot_position_angle(
 
     # Now use the PAs from the guider data (i.e., full frame).
     guider_data = solution.guider_data()
-    guider_data = guider_data.loc[guider_data.guide_mode == "guide"]
+    guider_data = guider_data.filter(polars.col("guide_mode") == "guide")
 
-    if len(guider_data.pa.dropna()) >= 2:
+    if guider_data["pa"].count() >= 2:
         ax = axd["global"]
         ax.axis("on")
 
@@ -303,7 +303,7 @@ def plot_position_angle(
 
 def _plot_pa_axes(
     ax: Axes,
-    data: pandas.DataFrame,
+    data: polars.DataFrame,
     title: str = "",
     pa_error_mode: str = "first",
     legend: bool = True,
@@ -318,10 +318,12 @@ def _plot_pa_axes(
     right_ax = ax.twinx()
     right_ax.ticklabel_format(useOffset=True)
 
+    frameno, pa = data["frameno"].to_numpy(), data["pa"].cast(polars.Float64).to_numpy()
+
     # Plot absolute position angle.
     (pa_plot,) = ax.plot(
-        data.frameno,
-        data.pa,
+        frameno,
+        pa,
         "b-",
         zorder=20,
         label="Position angle",
@@ -330,21 +332,21 @@ def _plot_pa_axes(
     # For the cameras we calculate the error wrt the mean PA.
     # For the full frame PAs we use the initial PA and calculate the "drift".
     if pa_error_mode == "first":
-        ref_pa = data.pa.dropna().iloc[0]
+        ref_pa = pa[numpy.isfinite(pa)][0]
     else:
-        ref_pa = data.pa.dropna().mean()
+        ref_pa = numpy.nanmean(pa)
 
     # Plot PA error.
     (pa_error_plot,) = right_ax.plot(
-        data.frameno,
-        ref_pa - data.pa,
+        frameno,
+        ref_pa - pa,
         "g-",
         zorder=20,
         label="PA error",
     )
 
     # If the PA error goes over the limit, show a band with the threshold.
-    abs_error = (ref_pa - data.pa).abs().max()
+    abs_error = numpy.nanmax(numpy.abs(ref_pa - pa))
     if abs_error > pa_threshold:
         right_ax.axhspan(
             ymin=-pa_threshold,
@@ -392,7 +394,7 @@ def plot_zero_point_or_fwhm(
 
     # Get guider data first. We'll use this to select camera frames to use.
     guider_data = solution.guider_data()
-    guider_data = guider_data.loc[guider_data.guide_mode == "guide"]
+    guider_data = guider_data.filter(polars.col("guide_mode") == "guide")
 
     # Plot top panels with the East and West camera zero point or FWHM.
     for camera_solution in solution.coadd_solutions:
@@ -405,11 +407,10 @@ def plot_zero_point_or_fwhm(
         # have starts blurred or moving. If there's at least one "gaia" in the
         # wcs_mode, use that. Otherwise this must be a reprocessed set of frames
         # which all have "astrometry.net". Then use the guider_data framenos.
-        if "gaia" in frame_data.wcs_mode.values:
-            frame_data = frame_data.loc[frame_data.wcs_mode == "gaia", :]
+        if "gaia" in frame_data["wcs_mode"]:
+            frame_data = frame_data.filter(polars.col("wcs_mode") == "gaia")
         else:
-            valid = numpy.isin(frame_data.frameno, guider_data.frameno)
-            frame_data = frame_data.loc[valid]
+            frame_data = frame_data.join(guider_data, on="frameno", how="semi")
 
         coadd_value = getattr(camera_solution, column)
 
@@ -452,7 +453,7 @@ def plot_zero_point_or_fwhm(
     # Now do the full frame. Almost identical to above.
     global_value = getattr(solution, column)
 
-    if len(guider_data.zero_point.dropna()) >= 2 or not numpy.isnan(global_value):
+    if guider_data["zero_point"].count() >= 2 or not numpy.isnan(global_value):
         ax = axd["global"]
         ax.axis("on")
 
@@ -490,7 +491,7 @@ def plot_zero_point_or_fwhm(
 def _plot_zero_point_or_fwhm_axes(
     ax: Axes,
     solution: GlobalSolution | CoAdd_CameraSolution,
-    data: pandas.DataFrame,
+    data: polars.DataFrame,
     coadd: float,
     column="zero_point",
     title: str | None = None,
@@ -502,8 +503,8 @@ def _plot_zero_point_or_fwhm_axes(
 
     # Plot the data for each frame.
     (plot,) = ax.plot(
-        data.frameno,
-        data[column],
+        data["frameno"].to_numpy(),
+        data[column].to_numpy(),
         "b-",
         label="Frames",
     )
@@ -521,7 +522,7 @@ def _plot_zero_point_or_fwhm_axes(
         handles.append(median_line)
 
     # Add label with warnings.
-    if len(data) > 0 and data["telescope"].iloc[0] != "spec":
+    if len(data) > 0 and data["telescope"][0] != "spec":
         if column == "zero_point":
             warn = solution.transp_warning()
         else:
@@ -580,22 +581,23 @@ def plot_guider_offsets(
         hspace=0.3,
     )
 
-    gdata = solution.guider_data()
-    gdata = gdata.loc[gdata.guide_mode == "guide"]
+    guider_data = solution.guider_data()
+    guider_data = guider_data.filter(polars.col("guide_mode") == "guide")
+    gdata = {column.name: column.to_numpy() for column in guider_data}
+    frameno = gdata["frameno"]
 
     # Top panel. On the left y axis plot the separation to the field
     # centre. In the right y axis plot the PA error (field - measured).
-    gdata["separation"] = numpy.hypot(gdata.ra_off, gdata.dec_off)
-    sep_data = gdata.loc[:, ["frameno", "separation"]]
+    separation = numpy.hypot(gdata["ra_off"], gdata["dec_off"])
 
     sep_ax = axd["sep"]
-    (sep_plot,) = sep_ax.plot(sep_data.frameno, sep_data.separation, "b-")
+    (sep_plot,) = sep_ax.plot(frameno, separation, "b-")
     sep_ax.set_xlabel("Frame number")
     sep_ax.set_ylabel("Separation [arcsec]", labelpad=10)
 
     sep_ax_r = sep_ax.twinx()
-    pa_off = gdata.pa_field - (gdata.pa - 180)
-    (pa_off_plot,) = sep_ax_r.plot(gdata.frameno, pa_off, "g-")
+    pa_off = gdata["pa_field"] - (gdata["pa"] - 180)
+    (pa_off_plot,) = sep_ax_r.plot(frameno, pa_off, "g-")
     sep_ax_r.set_ylabel("Position angle error [deg]", labelpad=10)
     sep_ax_r.legend(
         handles=[sep_plot, pa_off_plot],
@@ -606,8 +608,8 @@ def plot_guider_offsets(
 
     # Bottom left panel. Plot the measured offsets in RA, Dec..
     meas_ax = axd["meas"]
-    meas_ax.plot(gdata.frameno, gdata.ra_off, "b-", label="RA", linewidth=0.5)
-    meas_ax.plot(gdata.frameno, gdata.dec_off, "r-", label="Dec", linewidth=0.5)
+    meas_ax.plot(frameno, gdata["ra_off"], "b-", label="RA", linewidth=0.5)
+    meas_ax.plot(frameno, gdata["dec_off"], "r-", label="Dec", linewidth=0.5)
     meas_ax.legend(loc="lower left")
     meas_ax.set_xlabel("Frame number")
     meas_ax.set_ylabel("Measured error [arcsec]", labelpad=10)
@@ -616,8 +618,8 @@ def plot_guider_offsets(
     # No point in plotting PA corrections since they are not applied
     # during guiding and we have excluded acquisition.
     appl_ax = axd["applied"]
-    appl_ax.plot(gdata.frameno, gdata.ax0_applied, "b-", linewidth=0.5)
-    appl_ax.plot(gdata.frameno, gdata.ax1_applied, "r-", linewidth=0.5)
+    appl_ax.plot(frameno, gdata["ax0_applied"], "b-", linewidth=0.5)
+    appl_ax.plot(frameno, gdata["ax1_applied"], "r-", linewidth=0.5)
     appl_ax.set_xlabel("Frame number")
     appl_ax.set_ylabel("Applied offset [arcsec]")
     appl_ax.yaxis.tick_right()

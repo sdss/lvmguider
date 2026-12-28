@@ -13,7 +13,7 @@ import subprocess
 
 from typing import Any
 
-import pandas
+import polars
 import pytest
 from astropy.table import Table
 
@@ -28,8 +28,8 @@ from .simulation import SolveField, tan_wcs
 
 
 @pytest.fixture()
-def regions() -> pandas.DataFrame:
-    return pandas.DataFrame({"x": [10.0, 20.0, 30.0], "y": [5.0, 50.0, 40.0]})
+def regions() -> polars.DataFrame:
+    return polars.DataFrame({"x": [10.0, 20.0, 30.0], "y": [5.0, 50.0, 40.0]})
 
 
 @pytest.fixture()
@@ -43,7 +43,7 @@ def index_path(tmp_path: pathlib.Path) -> pathlib.Path:
 
 
 def quick(
-    index_path: pathlib.Path, regions: pandas.DataFrame, **kwargs
+    index_path: pathlib.Path, regions: polars.DataFrame, **kwargs
 ) -> AstrometrySolution:
     return astrometrynet_quick({5200: str(index_path)}, regions, 85, -50, 1, **kwargs)
 
@@ -91,7 +91,7 @@ def test_command_not_found(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Pa
 
 
 def test_quick(
-    index_path: pathlib.Path, regions: pandas.DataFrame, tmp_path: pathlib.Path
+    index_path: pathlib.Path, regions: polars.DataFrame, tmp_path: pathlib.Path
 ):
     root = tmp_path / "astrometry" / "test"
     SolveField.save_solution(tmp_path, "test", tan_wcs(85, -50, 30, (800, 550)))
@@ -120,7 +120,7 @@ def test_quick(
 
 
 def test_quick_all_scales(
-    index_path: pathlib.Path, regions: pandas.DataFrame, tmp_path: pathlib.Path
+    index_path: pathlib.Path, regions: polars.DataFrame, tmp_path: pathlib.Path
 ):
     root = tmp_path / "astrometry" / "test"
     solution = quick(index_path, regions, output_root=str(root))
@@ -130,14 +130,14 @@ def test_quick_all_scales(
 
 
 def test_quick_missing_scale(
-    index_path: pathlib.Path, regions: pandas.DataFrame, solve_field: SolveField
+    index_path: pathlib.Path, regions: polars.DataFrame, solve_field: SolveField
 ):
     with pytest.warns(UserWarning, match="No indices found for scale 5206"):
         quick(index_path, regions, scales={5200: [6]})
 
 
 def test_quick_removes_previous_solution(
-    index_path: pathlib.Path, regions: pandas.DataFrame, tmp_path: pathlib.Path
+    index_path: pathlib.Path, regions: polars.DataFrame, tmp_path: pathlib.Path
 ):
     root = tmp_path / "astrometry" / "test"
     root.parent.mkdir()
@@ -147,7 +147,7 @@ def test_quick_removes_previous_solution(
 
 
 def test_quick_raises(
-    index_path: pathlib.Path, regions: pandas.DataFrame, solve_field: SolveField
+    index_path: pathlib.Path, regions: polars.DataFrame, solve_field: SolveField
 ):
     solve_field.fail()
 
@@ -157,14 +157,14 @@ def test_quick_raises(
 
 @bug("the output of astrometry.net is not returned if the field is not solved")
 def test_quick_unsolved_output(
-    index_path: pathlib.Path, regions: pandas.DataFrame, solve_field: SolveField
+    index_path: pathlib.Path, regions: polars.DataFrame, solve_field: SolveField
 ):
     solve_field.fail()
 
     assert "Did not solve" in quick(index_path, regions).stderr
 
 
-def test_unsolved_solution(regions: pandas.DataFrame):
+def test_unsolved_solution(regions: polars.DataFrame):
     solution = AstrometrySolution(None, regions, "", "")
 
     assert not solution.solved
@@ -179,7 +179,7 @@ def test_unsolved_solution(regions: pandas.DataFrame):
     "angle",
     [0, pytest.param(60, marks=bug("the pixel scale depends on the rotation"))],
 )
-def test_pixel_scale(regions: pandas.DataFrame, angle: float):
+def test_pixel_scale(regions: polars.DataFrame, angle: float):
     wcs = tan_wcs(85, -50, angle, (800, 550))
     solution = AstrometrySolution(wcs, regions, "", "")
 

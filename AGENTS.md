@@ -46,6 +46,8 @@ Keep changes small, correct, and consistent with the existing architecture. Pref
 ## Working rules
 
 - Preserve backwards compatibility of the actor commands and keywords, the configuration, the names, keywords, and columns of the files, and the database tables unless a task explicitly requires a breaking change.
+- Tables are `polars` data frames. Do not use `pandas`, which is only installed because `seaborn` needs it. Create them with `dataframe_from_model()`, which sets the columns and types of the data model. Missing values are always null, never NaN, in the tables, the files, and the database.
+- Do not use data frames in a process created with a fork: `polars` can hang. Use `create_pool()` in `coadd.py`.
 - New FITS keywords and table columns must be added to `src/lvmguider/etc/datamodel.yml`. New columns also need a change in the database, which is done outside this repository.
 - Never change the logic that moves the telescope, the k-mirror, or the focuser (offsets and their sign, PID terms, limits, tolerances, transitions between acquisition and guiding, retries) without calling it out explicitly.
 - The k-mirror cannot apply negative corrections. Rotation is applied before, and not at the same time as, the RA/Dec correction, except in the first iteration. This is deliberate.
@@ -105,6 +107,7 @@ The tests run the real code against a simulation of everything that is outside o
 - `tests/conftest.py` defines the fixtures. Those that isolate the tests are always used: there is no network, `/data` is a temporary directory, the configuration is restored, and time is simulated. `asyncio.sleep()` returns immediately but the clock advances.
 - `actor` is a guider actor connected to the simulation. Send it commands with `command = await actor.invoke_mock_command("guide 85 -50 --one")` and wait for them with `await command`. `command` is a simpler replacement to call methods directly.
 - `exposure` is a copy of the frames taken during a spectrograph exposure, and `coadded` the result of co-adding them. The latter is shared: do not modify it.
+- `tests/data` has tables created by the last version that used `pandas`, from the same simulated exposure. `tests/test_tables.py` checks that the format and values of the files do not change.
 - The simulated actors and database are written from their use in this package. If the commands, keywords, or tables of the real ones change, the tests will not notice.
 
 Tests that describe the correct behaviour but fail due to a known bug are marked with `@bug("reason")`, from `tests/markers.py`. It is a strict `xfail`: when the bug is fixed the test fails until the mark is removed, so remove it in the same change. Use `uv run pytest -rx` to list the known bugs, and `--runxfail` to run them as normal tests and see how they fail. Do not write a passing test for a behaviour that is known to be wrong. Comments that start with `Behaviour decision` indicate that the current behaviour is tested but it may not be intended.

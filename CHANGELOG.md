@@ -2,11 +2,24 @@
 
 ## Next release
 
+### ✨ Improved
+
+* [#49](https://github.com/sdss/lvmguider/pull/49): Read the data model only once, which reduces the time needed to update the files and the database after each exposure.
+
 ### 🔧 Fixed
 
 * [#45](https://github.com/sdss/lvmguider/pull/45): Create the summary files of the night if the exposure number is larger than 32767. The type of the `spec_frameno` column is now `Int32`.
 * [#46](https://github.com/sdss/lvmguider/pull/46): Do not delete the rows of other nights with the same frame number when loading data to `agcam_frame`, and do not duplicate the rows of the second camera when a frame is updated. The existing rows are kept if the new ones cannot be loaded.
 * [#47](https://github.com/sdss/lvmguider/pull/47): Save the time needed to solve each camera in the `lvm.agcam` files (keyword `SOLVET`), so that the `solve_time` column of the co-added data is not empty. Loading that data to `lvmopsdb.guider_frame` requires adding the column to the table.
+* [#49](https://github.com/sdss/lvmguider/pull/49): Several bugs found while replacing `pandas` with `polars`:
+  * The Gaia `source_id` in the tables of sources was rounded, and did not correspond to the matched star, if any of the sources in the frame did not have a match.
+  * Exposing the cameras does not fail if the data of the frames cannot be loaded because the database is not available. Guiding still needs the database to query Gaia. The connections are now always closed.
+  * Focus sweeps do not fail, or return a wrong best focus, if there is a single star in some of the points. Those points have the same weight in the fit as the point with the largest scatter.
+  * `Focuser.reprocess()` reads the sources from the `.parquet` files.
+  * Measured offsets that are exactly zero are not loaded as null in the co-added data.
+  * `WARNFWHM` compares the FWHM of the co-added frame with the median of the individual frames, instead of with itself, and does not depend on the zero point.
+  * Sort the summary files of the night by telescope and frame number.
+  * Fix co-adding guider frames without cameras, querying a field without Gaia sources, and reprocessing old frames that cannot be solved.
 
 ### ⚙️ Engineering
 
@@ -16,6 +29,9 @@
   * Check types in CI, and use the locked versions of the dependencies in all the workflows.
   * Build the documentation with Python 3.13.
   * Add a test suite that runs the guider and the co-adds against a simulated telescope. Tests for known bugs are marked as expected failures.
+* [#49](https://github.com/sdss/lvmguider/pull/49): Replace `pandas` with `polars`:
+  * Remove `pandas`, `fastparquet`, and `pyarrow`. `pandas` is still installed as a dependency of `seaborn`. The columns and types of the `.parquet` files do not change, but they do not include the `pandas` metadata and index (`__index_level_0__`) anymore. To read them with `pandas` use `dtype_backend="pyarrow"`, since otherwise the columns of integers with missing values, such as `source_id`, are converted to floats.
+  * Spawn the processes used to co-add frames in parallel, since `polars` cannot be used after a fork.
 
 
 ## 0.9.0 - December 27, 2026

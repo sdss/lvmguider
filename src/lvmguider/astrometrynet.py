@@ -22,7 +22,7 @@ from typing import NamedTuple, TypeVar
 
 import anyio
 import numpy
-import pandas
+import polars
 from astropy.io import fits
 from astropy.table import Table
 from astropy.units import UnitsWarning
@@ -318,7 +318,7 @@ class AstrometryNet:
 
 def astrometrynet_quick(
     index_paths: dict[int, str],
-    regions: pandas.DataFrame,
+    regions: polars.DataFrame,
     ra: float,
     dec: float,
     pixel_scale: float,
@@ -343,7 +343,7 @@ def astrometrynet_quick(
         to path on disk, e.g.,
         ``{5200: "/data/astrometrynet/5200", 4100: "/data/astrometrynet/5100"}``.
     regions
-        A pandas data frame of source detections with at least three columns:
+        A data frame of source detections with at least three columns:
         ``x``, ``y``, and ``flux``. ``flux`` can be set to all ones if the
         fluxes have not been measured.
     ra
@@ -388,10 +388,10 @@ def astrometrynet_quick(
 
     """
 
-    if "flux" not in regions:
-        regions.loc[:, "flux"] = 1
+    if "flux" not in regions.columns:
+        regions = regions.with_columns(flux=polars.lit(1, dtype=polars.Int64))
 
-    xyls = Table.from_pandas(regions)
+    xyls = Table({column.name: column.to_numpy() for column in regions})
 
     if output_root:
         output_root = os.path.abspath(output_root)
@@ -434,8 +434,8 @@ def astrometrynet_quick(
 
     opts = {
         "backend_config": str(backend_config),
-        "width": width or max(regions.loc[:, "x"]),
-        "height": height or max(regions.loc[:, "y"]),
+        "width": width or regions["x"].max(),
+        "height": height or regions["y"].max(),
         "no_plots": not plot,
         "scale_low": pixel_scale * pixel_scale_factor_lo,
         "scale_high": pixel_scale * pixel_scale_factor_hi,
@@ -477,7 +477,7 @@ def astrometrynet_quick(
     else:
         stderr_s = ""
 
-    solution = AstrometrySolution(wcs=None, xyls=xyls.to_pandas(), stdout="", stderr="")
+    solution = AstrometrySolution(wcs=None, xyls=regions, stdout="", stderr="")
 
     if not wcs_output.exists():
         if raise_on_unsolved:
@@ -502,8 +502,15 @@ def astrometrynet_quick(
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=UnitsWarning)
 
-            stars = Table.read(corr_file).to_pandas()
-            solution.stars = stars
+            stars = Table.read(corr_file)
+
+        # FITS tables are big-endian.
+        solution.stars = polars.DataFrame(
+            {
+                name: stars[name].astype(stars[name].dtype.newbyteorder("="))
+                for name in stars.colnames
+            }
+        )
 
     return solution
 
@@ -513,10 +520,10 @@ class AstrometrySolution:
     """An astrometric solution."""
 
     wcs: WCS | None
-    xyls: pandas.DataFrame
+    xyls: polars.DataFrame
     stdout: str
     stderr: str
-    stars: pandas.DataFrame | None = None
+    stars: polars.DataFrame | None = None
 
     def __repr__(self) -> str:
         return f"<AstrometrySolution (solved={self.solved})>"

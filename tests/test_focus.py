@@ -15,7 +15,7 @@ import sys
 from typing import TYPE_CHECKING, Any
 
 import numpy
-import pandas
+import polars
 import pytest
 from astropy.io import fits
 
@@ -60,11 +60,11 @@ def positions(lvm: SimulatedLVM) -> list[float]:
 
 def create_data(
     focus: list[float], fwhm: list[float], n_sources: int = 5
-) -> pandas.DataFrame:
+) -> polars.DataFrame:
     """The sources from a focus sweep, with a small scatter in the FWHM."""
 
     scatter = numpy.linspace(-0.01, 0.01, n_sources) if n_sources > 1 else [0]
-    return pandas.DataFrame(
+    return polars.DataFrame(
         [
             {"dt": dt, "fwhm": value + delta, "xrms": 0.1, "valid": 1}
             for dt, value in zip(focus, fwhm, strict=True)
@@ -84,7 +84,7 @@ async def test_focus(command: Any, lvm: SimulatedLVM, sky: Sky, fit_method: str)
     assert positions(lvm)[:7] == pytest.approx([34.4, 34.6, 34.8, 35, 35.2, 35.4, 35.6])
     assert fit["xmin"] == pytest.approx(35.12, abs=0.1)
     assert sky.focus == positions(lvm)[-1] == round(fit["xmin"], 2)
-    assert sources.dt.nunique() == 7
+    assert sources["dt"].n_unique() == 7
 
     assert len(command.get("focus_point")) == 7
     best = command.get("best_focus")[0]
@@ -231,7 +231,6 @@ def test_fit_focus_three_points():
     assert fit["xmin"] == pytest.approx(35, abs=0.05)
 
 
-@bug("with a single star the weights are NaN")
 def test_fit_focus_one_star():
     fwhm = [2 * (focus - 35.1) ** 2 + 1.2 for focus in FOCUS]
     fit = Focuser("sci").fit_focus(create_data(FOCUS, fwhm, n_sources=1))
@@ -239,7 +238,20 @@ def test_fit_focus_one_star():
     assert fit["xmin"] == pytest.approx(35.1, abs=0.05)
 
 
-@bug("the sources are read from an extension that is no longer created")
+def test_fit_focus_one_star_last_point():
+    """The points with a single star do not have a standard deviation."""
+
+    fwhm = [2 * (focus - 35.1) ** 2 + 1.2 for focus in FOCUS]
+    data = create_data(FOCUS, fwhm)
+    last = data.filter(polars.col("dt") == FOCUS[-1]).head(1)
+    data = polars.concat([data.filter(polars.col("dt") < FOCUS[-1]), last])
+
+    fit = Focuser("sci").fit_focus(data)
+
+    assert fit["xmin"] == pytest.approx(35.1, abs=0.05)
+    assert fit["R2"] > 0.99
+
+
 async def test_reprocess(command: Any, lvm: SimulatedLVM):
     focuser = Focuser("sci")
     await focuser.focus(command, initial_guess=35, steps=5, plot=False)

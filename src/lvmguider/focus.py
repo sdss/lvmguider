@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 import matplotlib.pyplot as plt
 import numpy
-import pandas
+import polars
 import seaborn
 from astropy.io import fits
 from scipy.interpolate import UnivariateSpline
@@ -24,7 +24,7 @@ from scipy.interpolate import UnivariateSpline
 from sdsstools.logger import get_logger
 
 from lvmguider.actor.actor import ReferenceFocus
-from lvmguider.tools import run_in_executor
+from lvmguider.tools import read_sources, run_in_executor
 
 
 if TYPE_CHECKING:
@@ -81,7 +81,7 @@ class Focuser:
         plot: bool = True,
         plot_dir: str = "qa/focus",
         require_best_to_be_in_range: bool = True,
-    ) -> tuple[pandas.DataFrame, dict]:
+    ) -> tuple[polars.DataFrame, dict]:
         """Performs the focus routine.
 
         Parameters
@@ -138,7 +138,7 @@ class Focuser:
         if numpy.any(focus_grid <= 0):
             raise ValueError("Focus values out of range.")
 
-        source_list: list[pandas.DataFrame] = []
+        source_list: list[polars.DataFrame] = []
         files: list[pathlib.Path] = []
         framenos: list[int] = []
 
@@ -159,7 +159,7 @@ class Focuser:
                 command.warning(f"No sources detected at {focus_position} DT.")
                 continue
 
-            asources = pandas.concat(sources)
+            asources = polars.concat(sources)
             if len(asources) == 0:
                 command.warning(
                     f"No sources found for focus position {focus_position} DT. "
@@ -167,9 +167,10 @@ class Focuser:
                 )
                 continue
 
-            asources["dt"] = focus_position
+            asources = asources.with_columns(dt=polars.lit(float(focus_position)))
 
-            fwhm = float(numpy.percentile(asources.loc[asources.valid == 1].fwhm, 25))
+            valid = asources.filter(polars.col("valid") == 1)
+            fwhm = float(numpy.percentile(valid["fwhm"].to_numpy(), 25))
             command.info(
                 focus_point={
                     "focus": round(focus_position, 2),
@@ -183,7 +184,7 @@ class Focuser:
         if len(source_list) < 3:
             raise ValueError("Insufficient number of focus points.")
 
-        sources = pandas.concat(source_list)
+        sources = polars.concat(source_list)
         fit_data = self.fit_focus(sources, fit_method=fit_method)
 
         focus = fit_data["xmin"]
@@ -312,18 +313,18 @@ class Focuser:
 
     def fit_focus(
         self,
-        sources: pandas.DataFrame,
+        sources: polars.DataFrame,
         fit_method: str = "spline",
     ) -> dict[str, Any]:
         """Fits the data and returns the best focus and measured FWHM."""
 
-        sources_valid = sources.loc[sources.valid == 1]
+        sources_valid = sources.filter(polars.col("valid") == 1)
 
         if fit_method == "parabola":
             a, b, c, R2 = fit_parabola(
-                sources_valid.dt.tolist(),
-                sources_valid.fwhm.tolist(),
-                sources_valid.xrms.tolist(),
+                sources_valid["dt"].to_list(),
+                sources_valid["fwhm"].to_list(),
+                sources_valid["xrms"].to_list(),
             )
 
             xmin = -b / 2 / a
@@ -332,18 +333,26 @@ class Focuser:
             return {"xmin": xmin, "ymin": ymin, "R2": R2, "coeffs": [a, b, c]}
 
         elif fit_method == "spline":
-            fwhm = sources_valid.groupby("dt").apply(
-                lambda gg: pandas.Series(
-                    {
-                        "fwhm": numpy.percentile(gg.fwhm, 25),
-                        "std": gg.fwhm.std(),
-                    }
+            fwhm = (
+                sources_valid.group_by("dt")
+                .agg(
+                    polars.col("fwhm").quantile(0.25, "linear"),
+                    polars.col("fwhm").std().alias("std"),
                 )
+                .sort("dt")
             )
 
-            x = fwhm.index.to_numpy(dtype=numpy.float32)
-            y = fwhm.fwhm.to_numpy(dtype=numpy.float32)
-            w = 1.0 / fwhm["std"].to_numpy(dtype=numpy.float32)
+            x = fwhm["dt"].to_numpy().astype(numpy.float32)
+            y = fwhm["fwhm"].to_numpy().astype(numpy.float32)
+
+            # The deviation is not defined for the points with a single star. Give them
+            # the same weight as the point with the largest scatter. If there are not
+            # any others, do not use weights.
+            w = None
+            if fwhm["std"].count() > 0:
+                std = fwhm["std"].fill_null(strategy="max")
+                w = 1.0 / std.to_numpy().astype(numpy.float32)
+
             spline, R2 = fit_spline(x, y, w=w)
 
             x_refine = numpy.arange(numpy.min(x), numpy.max(x), 0.01)
@@ -360,7 +369,7 @@ class Focuser:
 
     def plot(
         self,
-        data: pandas.DataFrame,
+        data: polars.DataFrame,
         fit_method: str,
         plot_path: pathlib.Path,
         fit_params: dict | None = None,
@@ -371,33 +380,36 @@ class Focuser:
             fit_params = {}
         seaborn.set_theme(palette="deep")
 
-        data_valid = data.loc[(data.xfitvalid == 1) & (data.yfitvalid == 1)]
+        data_valid = data.filter(
+            polars.col("xfitvalid") == 1,
+            polars.col("yfitvalid") == 1,
+        )
 
         with plt.ioff():
             fig, ax = plt.subplots(nrows=1, ncols=1, figsize=(13, 8))
 
             ax.scatter(
-                data_valid.dt,
-                data_valid.fwhm,
+                data_valid["dt"].to_numpy(),
+                data_valid["fwhm"].to_numpy(),
                 s=10,
                 color="y",
                 ec="None",
                 alpha=0.3,
             )
 
-            fwhm_median = data_valid.groupby("dt").fwhm.median()
+            fwhm_median = data_valid.group_by("dt").agg(polars.median("fwhm"))
 
             ax.scatter(
-                fwhm_median.index,
-                fwhm_median,
+                fwhm_median["dt"].to_numpy(),
+                fwhm_median["fwhm"].to_numpy(),
                 ec="None",
                 color="r",
                 alpha=0.8,
                 s=20,
             )
 
-            xmin = numpy.min(data_valid.dt.to_numpy()).astype(numpy.float32)
-            xmax = numpy.max(data_valid.dt.to_numpy()).astype(numpy.float32)
+            xmin = numpy.float32(data_valid["dt"].to_numpy().min())
+            xmax = numpy.float32(data_valid["dt"].to_numpy().max())
 
             xx = numpy.arange(xmin - 0.5, xmax + 0.5, 0.01)
 
@@ -422,7 +434,7 @@ class Focuser:
                 zorder=10,
             )
 
-            ax.set_ylim(0.5, max(fwhm_median.values.astype(float)) + 0.5)
+            ax.set_ylim(0.5, fwhm_median["fwhm"].to_numpy().max() + 0.5)
             ax.set_xlabel("Focuser position [DT]")
             ax.set_ylabel("FWHM [arcsec]")
 
@@ -480,10 +492,10 @@ class Focuser:
             hdul = fits.open(str(file))
             focus_position = hdul["RAW"].header["FOCUSDT"]
 
-            sources.append(pandas.DataFrame(hdul["SOURCES"].data))
-            sources[-1]["dt"] = focus_position
+            file_sources = read_sources(pathlib.Path(file).with_suffix(".parquet"))
+            sources.append(file_sources.with_columns(dt=polars.lit(focus_position)))
 
-        data = pandas.concat(sources)
+        data = polars.concat(sources)
 
         fit_data = self.fit_focus(
             data,

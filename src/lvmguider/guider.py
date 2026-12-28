@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING
 
 import numpy
 import numpy.typing as npt
-import pandas
 from astropy.coordinates import EarthLocation
 from astropy.io import fits
 from astropy.time import Time
@@ -25,7 +24,11 @@ from simple_pid import PID
 from sdsstools.time import get_sjd
 
 from lvmguider import __version__, config
-from lvmguider.dataclasses import CameraSolution, GuiderSolution
+from lvmguider.dataclasses import (
+    CameraSolution,
+    GuiderSolution,
+    framedata_to_dataframe,
+)
 from lvmguider.maskbits import GuiderStatus
 from lvmguider.tools import (
     dataframe_to_database,
@@ -36,6 +39,7 @@ from lvmguider.tools import (
     get_guider_path,
     header_from_model,
     nan_or_none,
+    read_sources,
     run_in_executor,
     update_fits,
 )
@@ -250,7 +254,6 @@ class Guider:
 
         else:
             try:
-                assert guider_solution.sources is not None
                 ff_wcs = wcs_from_gaia(guider_solution.sources, ["x_ff", "z_ff"])
                 guider_solution.wcs = ff_wcs
 
@@ -423,8 +426,7 @@ class Guider:
                 telescope=self.telescope,
             )
 
-        sources = pandas.read_parquet(sources_file, dtype_backend="pyarrow")
-        matched_sources = sources.copy()
+        sources = read_sources(sources_file)
 
         ra: float = hdul["RAW"].header["RA"]
         dec: float = hdul["RAW"].header["DEC"]
@@ -466,12 +468,7 @@ class Guider:
             if solution.solved:
                 with elapsed_time(self.command, f"{camname}: match sources with Gaia"):
                     # TODO: this should run in an executor.
-                    matched_sources, _ = match_with_gaia(
-                        solution.wcs,
-                        sources,
-                        concat=True,
-                    )
-                    sources = matched_sources
+                    sources, _ = match_with_gaia(solution.wcs, sources)
                     matched = True
                     wcs = solution.wcs
             else:
@@ -493,14 +490,8 @@ class Guider:
             # Here we match with Gaia first, then use those matches to
             # define the WCS.
             with elapsed_time(self.command, f"{camname}: match sources with Gaia"):
-                matched_sources, nmatches = match_with_gaia(
-                    ref_wcs,
-                    sources,
-                    concat=True,
-                    max_separation=5,
-                )
+                sources, nmatches = match_with_gaia(ref_wcs, sources, max_separation=5)
 
-            sources = matched_sources
             matched = True
 
             if nmatches < 5:
@@ -512,12 +503,11 @@ class Guider:
                 return await self.solve_camera(file, force_astrometry_net=True)
             else:
                 with elapsed_time(self.command, "creating WCS from Gaia sources"):
-                    wcs = wcs_from_gaia(matched_sources)
+                    wcs = wcs_from_gaia(sources)
 
         # Get zero-point. This is safe even if it did not solve.
         with elapsed_time(self.command, f"{camname}: estimating zero point"):
-            zp = estimate_zeropoint(data, sources)
-            sources.update(zp)
+            sources = sources.with_columns(*estimate_zeropoint(data, sources))
 
         solve_time = round(time.time() - t0, 3)
 
@@ -698,8 +688,6 @@ class Guider:
         coros = []
         update_agcam_database: bool = False
 
-        assert guider_solution.sources is not None
-
         # Update lvm.agcam PROC extension.
         for solution in guider_solution.solutions:
             file = solution.path.absolute()
@@ -732,8 +720,7 @@ class Guider:
 
             # Update the sources file for each camera.
             sources_cam_path = file.with_suffix(".parquet")
-            if solution.sources is not None:
-                solution.sources.to_parquet(sources_cam_path)
+            solution.sources.write_parquet(sources_cam_path)
 
         guider_path = get_guider_path(guider_solution.solutions[0].path)
         sources_path = guider_path.with_suffix(".parquet")
@@ -794,7 +781,9 @@ class Guider:
 
         coros.append(run_in_executor(guider_hdul.writeto, str(guider_path)))
 
-        coros.append(run_in_executor(guider_solution.sources.to_parquet, sources_path))
+        coros.append(
+            run_in_executor(guider_solution.sources.write_parquet, sources_path)
+        )
 
         with elapsed_time(self.command, "update PROC HDU and create lvm.guider file"):
             await asyncio.gather(*coros)
@@ -802,15 +791,14 @@ class Guider:
         # If we have solved the cameras, update the database.
         if update_agcam_database:
             with elapsed_time(self.command, "updating lvm.agcam DB records"):
-                camera_frame_dfs = []
-                for solution in guider_solution.solutions:
-                    fn = solution.path.absolute()
-                    cs = CameraSolution.open(fn)
-                    camera_frame_dfs.append(cs.to_framedata().to_dataframe())
+                frames = [
+                    CameraSolution.open(solution.path.absolute()).to_framedata()
+                    for solution in guider_solution.solutions
+                ]
 
                 await run_in_executor(
                     dataframe_to_database,
-                    pandas.concat(camera_frame_dfs, axis=0, ignore_index=True),
+                    framedata_to_dataframe(frames),
                     config["database"]["agcam_frame_table"],
                     delete_columns=["mjd", "frameno", "telescope", "camera"],
                     raise_on_error=False,

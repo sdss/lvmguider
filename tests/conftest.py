@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 import astropy.utils.iers
 import matplotlib.pyplot as plt
-import pandas
+import polars
 import psycopg2
 import pytest
 from astropy.io import fits
@@ -267,7 +267,7 @@ def exposure_database(
 ) -> SimulatedDatabase:
     """A database with the stars in the fields of the exposure."""
 
-    stars = pandas.read_csv(data_path / "stars.csv")
+    stars = polars.read_csv(data_path / "stars.csv")
     return patch_database(monkeypatch, tmp_path / "exposure_database", stars)
 
 
@@ -284,7 +284,7 @@ def coadded(
         file = _copy_exposure(_exposure, path / "data")
         patch_time(monkeypatch, Clock())
         patch_data_path(monkeypatch, path / "data")
-        stars = pandas.read_csv(path / "data/stars.csv")
+        stars = polars.read_csv(path / "data/stars.csv")
         database = patch_database(monkeypatch, path / "database", stars)
 
         coadd_from_spec_frame(file, telescopes=["sci", "spec"], multiprocess_mode=None)

@@ -13,7 +13,7 @@ import asyncio
 from typing import TYPE_CHECKING, Any
 
 import numpy
-import pandas
+import polars
 import pytest
 from astropy.io import fits
 
@@ -56,8 +56,8 @@ async def test_expose(cameras: Cameras, command: Any, lvm: SimulatedLVM):
 
     assert sources is not None and len(sources) == 2
     for file in filenames:
-        table = pandas.read_parquet(file.with_suffix(".parquet"))
-        assert table.valid.sum() >= 10
+        table = polars.read_parquet(file.with_suffix(".parquet"))
+        assert table["valid"].sum() >= 10
 
         proc = fits.getheader(file, "PROC")
         assert proc["SOURCESF"] == file.with_suffix(".parquet").name
@@ -201,12 +201,13 @@ async def test_dark_not_used_to_extract_sources(
     await cameras.expose(command, flavour="dark")
     (filename, *_), *_ = await cameras.expose(command, extract_sources=True)
 
-    def is_detected(sources: pandas.DataFrame) -> bool:
-        return bool((numpy.hypot(sources.x - 400, sources.y - 300) < 2).any())
+    def is_detected(sources: polars.DataFrame) -> bool:
+        x, y = sources.select("x", "y").to_numpy().T
+        return bool((numpy.hypot(x - 400, y - 300) < 2).any())
 
     # Behaviour decision: the name of the dark is written to the file after extracting
     # the sources, so at that point the dark is not subtracted.
-    assert is_detected(pandas.read_parquet(filename.with_suffix(".parquet")))
+    assert is_detected(polars.read_parquet(filename.with_suffix(".parquet")))
     assert not is_detected(extract_sources(filename))
 
 
@@ -276,10 +277,10 @@ async def test_database(
     await cameras.expose(command, extract_sources=True)
 
     frames = database.table("lvmopsdb.agcam_frame")
-    assert sorted(frames.camera) == ["east", "west"]
-    assert set(frames.telescope) == {"sci"}
-    assert (frames.exptime == 5).all()
-    assert (frames.fwhm > 3).all()
+    assert sorted(frames["camera"]) == ["east", "west"]
+    assert set(frames["telescope"]) == {"sci"}
+    assert (frames["exptime"] == 5).all()
+    assert (frames["fwhm"] > 3).all()
 
 
 async def test_database_keeps_other_nights(
@@ -293,10 +294,9 @@ async def test_database_keeps_other_nights(
     await cameras.expose(command)
 
     frames = database.table("lvmopsdb.agcam_frame")
-    assert sorted(frames.mjd) == [61055, 61055, 61056, 61056]
+    assert sorted(frames["mjd"]) == [61055, 61055, 61056, 61056]
 
 
-@bug("peewee.OperationalError is not caught, so a database failure stops the guider")
 async def test_database_not_available(cameras: Cameras, command: Any, monkeypatch):
     import peewee
 

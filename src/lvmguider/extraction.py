@@ -12,7 +12,7 @@ import pathlib
 import warnings
 
 import numpy
-import pandas
+import polars
 import seaborn
 import sep
 from astropy.io import fits
@@ -42,7 +42,7 @@ def sextractor_quick(
     clean: bool = True,
     minarea: int = 10,
     return_background: bool = False,
-) -> pandas.DataFrame | tuple[pandas.DataFrame, NDArray]:
+) -> polars.DataFrame | tuple[polars.DataFrame, NDArray]:
     """Runs a quick extraction using SExtractor (sep).
 
     Parameters
@@ -76,16 +76,15 @@ def sextractor_quick(
 
     stars = sep.extract(data - background, threshold, err=rms, minarea=minarea)
 
-    df = pandas.DataFrame(stars)
+    a, b, ecc = polars.col("a"), polars.col("b"), polars.col("ecc")
 
-    df["ecc"] = numpy.sqrt(df.a**2 - df.b**2) / df.a
+    df = polars.DataFrame({name: stars[name] for name in stars.dtype.names})
+    df = df.with_columns(ecc=(a**2 - b**2).sqrt() / a)
 
     if clean:
-        filter = (df.cpeak < 60000) & (df.ecc < 0.8) & (df.ecc > 0.05)
-        df = df.loc[filter]
+        df = df.filter(polars.col("cpeak") < 60000, ecc < 0.8, ecc > 0.05)
 
-    df = df.loc[df.tnpix > minarea]
-    df = df.reset_index(drop=True)
+    df = df.filter(polars.col("tnpix") > minarea)
 
     if return_background:
         return df, background
@@ -284,10 +283,8 @@ def extract_marginal(
 
     """
 
-    # Create an initial, empty sources DF with all the columns and types.
     if sextractor_quick_options is None:
         sextractor_quick_options = {}
-    detections = dataframe_from_model("SOURCES")
 
     data = data.astype("f8")
 
@@ -301,30 +298,24 @@ def extract_marginal(
         **sextractor_quick_options,
     )
 
-    assert isinstance(sex_detections, pandas.DataFrame)
+    assert isinstance(sex_detections, polars.DataFrame)
     assert isinstance(back, numpy.ndarray)
 
-    for column in sex_detections.columns:
-        dtype = detections.dtypes[column]
-        detections[column] = sex_detections[column].astype(dtype)
-
-    detections.loc[:, "valid"] = 1
+    # Add all the columns of the data model, with the correct types.
+    detections = dataframe_from_model("SOURCES", sex_detections)
 
     if exclude_border:
-        detections = detections.loc[
-            (detections.x > box_size // 2)
-            & (detections.x < data.shape[1] - box_size // 2)
-            & (detections.y > box_size // 2)
-            & (detections.y < data.shape[0] - box_size // 2),
-            :,
-        ]
+        x, y = polars.col("x"), polars.col("y")
+        detections = detections.filter(
+            x > box_size // 2,
+            x < data.shape[1] - box_size // 2,
+            y > box_size // 2,
+            y < data.shape[0] - box_size // 2,
+        )
 
-    detections.sort_values("flux", ascending=False, inplace=True)
-    if max_detections and len(detections) > max_detections:
+    detections = detections.sort("flux", descending=True, maintain_order=True)
+    if max_detections:
         detections = detections.head(max_detections)
-
-    # Reset index to be sequential.
-    detections.reset_index(drop=True, inplace=True)
 
     if len(detections) == 0:
         return detections
@@ -334,40 +325,36 @@ def extract_marginal(
     sub = data - back.back()
     assert sub is not None
 
-    for axis in [1, 0]:
-        ax = "x" if axis == 1 else "y"
+    for axis, ax in [(1, "x"), (0, "y")]:
+        fits_ax = [
+            fit_gaussian_to_marginal(sub, x, y, box_size, axis=axis, sigma_0=sigma_0)
+            for x, y in detections.select("x", "y").iter_rows()
+        ]
 
-        fit_df = detections.apply(
-            lambda d, axis=axis, ax=ax: pandas.Series(
-                fit_gaussian_to_marginal(
-                    sub,
-                    d.x,
-                    d.y,
-                    box_size,
-                    axis=axis,
-                    sigma_0=sigma_0,
-                ),
-                index=[f"{ax}1", f"{ax}std", f"{ax}rms", f"{ax}fitvalid"],
-            ),
-            axis=1,
+        names = [f"{ax}1", f"{ax}std", f"{ax}rms", f"{ax}fitvalid"]
+        detections = detections.with_columns(
+            polars.Series(name, numpy.array(values, float)).cast(
+                detections.schema[name]
+            )
+            for name, values in zip(names, zip(*fits_ax))
         )
 
-        for column in fit_df.columns:
-            dtype = detections.dtypes[column]
-            detections[column] = fit_df[column].astype(dtype)
-
     # Calculate FWHM as average of xstd and ystd.
-    detections.loc[:, "fwhm"] = 0.5 * (detections.xstd + detections.ystd).astype("f4")
-    detections.loc[:, "fwhm"] *= 2.355
+    fwhm = 0.5 * (detections["xstd"] + detections["ystd"]).to_numpy().astype("f4")
+    fwhm = (fwhm.astype("f8") * 2.355).astype("f4")
 
-    invalid = (detections.xfitvalid == 0) | (detections.yfitvalid == 0)
-    detections.loc[invalid, "valid"] = 0
+    valid = detections.select(
+        (polars.col("xfitvalid") != 0) & (polars.col("yfitvalid") != 0)
+    )
+    valid = valid.to_series().to_numpy().copy()
 
     # Reject non-stellar objects and mark them as invalid.
-    valid_fwhm = detections.loc[detections.valid == 1, "fwhm"]
-    fwhm_masked = sigma_clip(valid_fwhm.to_numpy(), sigma=2)
-    invalid_index = valid_fwhm.index[fwhm_masked.mask]
-    detections.loc[invalid_index, "valid"] = 0
+    valid[valid] = ~sigma_clip(fwhm[valid], sigma=2).mask
+
+    detections = detections.with_columns(
+        polars.Series("fwhm", fwhm, dtype=polars.Float32),
+        polars.Series("valid", valid).cast(polars.Int8),
+    )
 
     if plot is not None:
         if not isinstance(plot, pathlib.Path) and not isinstance(plot, str):
@@ -387,31 +374,28 @@ def extract_marginal(
                     cmap="gray",
                 )
 
-                if len(detections) > 0:
-                    ax.scatter(
-                        detections.x,
-                        detections.y,
-                        marker="x",
-                        c="r",
-                    )
+                ax.scatter(
+                    detections["x"].to_numpy(),
+                    detections["y"].to_numpy(),
+                    marker="x",
+                    c="r",
+                )
 
-                    for reg, row in detections.iterrows():
-                        ax.annotate(
-                            str(reg),
-                            (row.x + 15, row.y + 15),
-                            fontsize=10,
-                            color="k",
-                        )
+                regions = detections.with_row_index("region")
+                for row in regions.iter_rows(named=True):
+                    ax.annotate(
+                        str(row["region"]),
+                        (row["x"] + 15, row["y"] + 15),
+                        fontsize=10,
+                        color="k",
+                    )
 
                 ax.set_title(plot_title or "", fontsize=15, pad=20)
 
                 pdf.savefig(figure)
                 plt.close(figure)
 
-                for ii in range(0, len(detections), n_rows_plot):
-                    sample = detections.iloc[ii : ii + n_rows_plot]
-                    if len(sample) == 0:
-                        break
+                for sample in regions.iter_slices(n_rows_plot):
                     _plot_one_page(pdf, sub, sample, box_size, n_rows_plot)
 
             plt.close("all")
@@ -425,7 +409,7 @@ def extract_marginal(
 def _plot_one_page(
     pdf: PdfPages,
     data: NDArray,
-    df: pandas.DataFrame,
+    df: polars.DataFrame,
     box_size: int,
     n_rows: int,
 ):
@@ -433,13 +417,12 @@ def _plot_one_page(
 
     figure, ax = plt.subplots(n_rows, 2, figsize=(8.5, 11))
 
-    ii = 0
-    for region, row in df.iterrows():
+    for ii, row in enumerate(df.iter_rows(named=True)):
         for col_ax, axis in enumerate(["x", "y"]):
             marginal = get_marginal(
                 data,
-                row.x,
-                row.y,
+                row["x"],
+                row["y"],
                 box_size,
                 axis=0 if axis == "y" else 1,
             )
@@ -452,14 +435,9 @@ def _plot_one_page(
                 ls="dotted",
             )
 
-            if axis == "x":
-                mean = row.x1
-                rms = row.xrms
-                stddev = row.xstd
-            else:
-                mean = row.y1
-                rms = row.yrms
-                stddev = row.ystd
+            mean = row[f"{axis}1"]
+            rms = row[f"{axis}rms"]
+            stddev = row[f"{axis}std"]
 
             model = Gaussian1D(1, mean, stddev)
             ax[ii][col_ax].plot(
@@ -471,7 +449,7 @@ def _plot_one_page(
 
             title = ""
             if axis == "x":
-                title += f"Region {region}: "
+                title += f"Region {row['region']}: "
             title += rf"$\overline{{{axis}}}={mean:.1f},\ $"
             title += rf"$\sigma_{axis}={stddev:.2f},\ $"
             title += f"RMS={rms:.3f}"
@@ -480,12 +458,9 @@ def _plot_one_page(
             ax[ii][col_ax].tick_params(labelsize=10)
             ax[ii][col_ax].tick_params(labelsize=10)
 
-        ii += 1
-
-    if ii < n_rows - 1:
-        for jj in range(ii, n_rows):
-            ax[jj][0].axis("off")
-            ax[jj][1].axis("off")
+    for jj in range(len(df), n_rows):
+        ax[jj][0].axis("off")
+        ax[jj][1].axis("off")
 
     figure.subplots_adjust(hspace=0.6, top=0.97, bottom=0.03, left=0.05, right=0.95)
 
@@ -513,8 +488,6 @@ def extract_sources(filename: str | pathlib.Path, subtract_dark: bool = True):
 
     """
 
-    from lvmguider.transformations import ag_to_full_frame
-
     hdul = fits.open(filename)
     raw = get_raw_extension(hdul)
     data, _ = get_dark_subtracted_data(filename, hdul)
@@ -530,13 +503,22 @@ def extract_sources(filename: str | pathlib.Path, subtract_dark: bool = True):
     camname = raw.header["CAMNAME"]
     telescope = raw.header["TELESCOP"]
 
-    sources["camera"] = camname
-    sources["telescope"] = telescope
-
-    xy = sources.loc[:, ["x", "y"]].to_numpy()
-    ff_locs, _ = ag_to_full_frame(f"{telescope}-{camname[0]}", xy)
-    sources.loc[:, ["x_ff", "z_ff"]] = numpy.array(ff_locs, dtype="float32")
-
     hdul.close()
 
-    return sources
+    return add_camera_columns(sources, telescope, camname)
+
+
+def add_camera_columns(sources: polars.DataFrame, telescope: str, camera: str):
+    """Adds the telescope, the camera, and the full frame coordinates to the sources."""
+
+    from lvmguider.transformations import ag_to_full_frame
+
+    xy = sources.select("x", "y").to_numpy()
+    ff_locs, _ = ag_to_full_frame(f"{telescope}-{camera[0]}", xy)
+
+    return sources.with_columns(
+        polars.lit(telescope).alias("telescope"),
+        polars.lit(camera).alias("camera"),
+        polars.Series("x_ff", ff_locs[:, 0], dtype=polars.Float32),
+        polars.Series("z_ff", ff_locs[:, 1], dtype=polars.Float32),
+    )

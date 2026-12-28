@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import pathlib
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import numpy
 import numpy.typing as npt
-import pandas
+import polars
 from astropy.io import fits
 from astropy.time import Time
 from astropy.wcs import WCS, FITSFixedWarning
@@ -25,13 +26,16 @@ from packaging.version import Version
 from sdsstools.time import get_sjd
 
 from lvmguider import config, log
-from lvmguider.tools import dataframe_from_model, get_frameno
+from lvmguider.tools import (
+    dataframe_from_model,
+    get_frameno,
+    read_sources,
+    to_valid_array,
+)
 from lvmguider.transformations import get_crota2
 
 
 if TYPE_CHECKING:
-    from pandas._libs.missing import NAType
-
     from lvmguider.types import ARRAY_2D_F32
 
 
@@ -41,17 +45,46 @@ __all__ = ["CameraSolution", "FrameData", "GuiderSolution"]
 WCS_MODE_T = Literal["none", "astrometrynet", "gaia"]
 
 
+def empty_sources() -> polars.DataFrame:
+    """Returns a table of sources without rows."""
+
+    return dataframe_from_model("SOURCES")
+
+
+def concat_sources(solutions: Sequence[CameraSolution]) -> polars.DataFrame:
+    """Concatenates the sources from several cameras."""
+
+    if len(solutions) == 0:
+        return empty_sources()
+
+    return polars.concat([solution.sources for solution in solutions])
+
+
+def get_pointing(wcs: WCS | None, pixel: Sequence[float] | npt.NDArray):
+    """Returns the RA and Dec of a pixel, or NaNs if there is no WCS."""
+
+    if wcs is None:
+        return numpy.array([numpy.nan, numpy.nan])
+
+    skyc = wcs.pixel_to_world(*pixel)
+    return numpy.array([skyc.ra.deg, skyc.dec.deg])
+
+
 @dataclass(kw_only=True)
 class BaseSolution:
     """A base class for an object with an astrometric solution."""
+
+    #: Entry in the configuration with the central pixel of the WCS.
+    central_pixel: ClassVar[str] = "xz_full_frame"
 
     telescope: str
     wcs: WCS | None = None
     matched: bool = False
 
-    def __post_init__(self):
-        if self.sources is None:
-            self.sources = dataframe_from_model("SOURCES")
+    if TYPE_CHECKING:
+        # Defined by the subclasses, as a field or as a property.
+        @property
+        def sources(self) -> polars.DataFrame: ...
 
     @property
     def solved(self):
@@ -72,44 +105,37 @@ class BaseSolution:
     def zero_point(self):
         """Returns the median zero point."""
 
-        if self.sources is not None and len(data := self.sources.zp.dropna()) > 0:
-            return float(data.median())
+        zero_points = to_valid_array(self.sources["zp"])
 
-        return numpy.nan
+        return float(numpy.median(zero_points)) if len(zero_points) > 0 else numpy.nan
 
     @property
     def fwhm(self):
-        """Returns the FWHM from the extracted sources."""
+        """Returns the FWHM, as the first quartile of the valid sources."""
 
-        if self.sources is not None:
-            fwhms = self.sources.loc[self.sources.valid == 1].fwhm.dropna()
-            if len(fwhms) == 0:
-                return numpy.nan
-            perc_25 = numpy.percentile(fwhms, 25)
-            return float(perc_25)
+        valid = self.sources.filter(polars.col("valid") == 1)
+        fwhms = valid["fwhm"].drop_nulls().drop_nans().to_numpy()
 
-        return numpy.nan
+        return float(numpy.percentile(fwhms, 25)) if len(fwhms) > 0 else numpy.nan
 
     @property
     def pointing(self) -> npt.NDArray[numpy.float64]:
-        """Returns the camera pointing at its central pixel."""
+        """Returns the pointing at the central pixel of the camera or full frame."""
 
-        if not self.wcs:
-            return numpy.array([numpy.nan, numpy.nan])
-
-        skyc = self.wcs.pixel_to_world(*config["xz_ag_frame"])
-        return numpy.array([skyc.ra.deg, skyc.dec.deg])
+        return get_pointing(self.wcs, config[self.central_pixel])
 
 
 @dataclass(kw_only=True)
 class CameraSolution(BaseSolution):
     """A camera solution, including the determined WCS."""
 
+    central_pixel: ClassVar[str] = "xz_ag_frame"
+
     frameno: int
     camera: str
     path: pathlib.Path
     date_obs: Time = field(default_factory=lambda: Time.now())
-    sources: pandas.DataFrame | None = None
+    sources: polars.DataFrame = field(default_factory=empty_sources)
     ref_frame: pathlib.Path | None = None
     wcs_mode: WCS_MODE_T = "none"
     guider_version: Version = field(default_factory=lambda: Version("0.0.0"))
@@ -138,13 +164,10 @@ class CameraSolution(BaseSolution):
                 "The file was generated with an unsupported version of lvmguider."
             )
 
-        sources: pandas.DataFrame | None = None
         if proc["SOURCESF"]:
-            dirname = file.parent
-            sources = pandas.read_parquet(
-                dirname / proc["SOURCESF"],
-                dtype_backend="pyarrow",
-            )
+            sources = read_sources(file.parent / proc["SOURCESF"])
+        else:
+            sources = empty_sources()
 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=FITSFixedWarning)
@@ -170,7 +193,7 @@ class CameraSolution(BaseSolution):
             sources=sources,
             wcs=wcs,
             wcs_mode=wcs_mode,
-            matched=len(sources.ra.dropna()) > 0 if sources is not None else False,
+            matched=sources["ra"].count() > 0,
             ref_frame=ref_frame,
             guider_version=guiderv,
             solve_time=solve_time,
@@ -266,12 +289,9 @@ class GuiderSolution(BaseSolution):
 
     @property
     def sources(self):
-        """Concatenates sources from the co-added solutions."""
+        """Concatenates sources from the camera solutions."""
 
-        return pandas.concat(
-            [cs.sources for cs in self.solutions if cs.sources is not None],
-            axis=0,
-        )
+        return concat_sources(self.solutions)
 
     def __getitem__(self, key: str):
         """Returns the associated camera solution."""
@@ -283,30 +303,10 @@ class GuiderSolution(BaseSolution):
         raise KeyError(f"Invalid camera name {key!r}.")
 
     @property
-    def pointing(self) -> npt.NDArray[numpy.float64]:
-        """Returns the telescope pointing at boresight from the WCS."""
-
-        if not self.wcs:
-            return numpy.array([numpy.nan, numpy.nan])
-
-        skyc = self.wcs.pixel_to_world(*config["xz_full_frame"])
-        return numpy.array([skyc.ra.deg, skyc.dec.deg])
-
-    @property
     def pixel_pointing(self) -> npt.NDArray[numpy.float64]:
         """Returns the telescope pointing at the full frame pixel from the WCS."""
 
-        if not self.wcs:
-            return numpy.array([numpy.nan, numpy.nan])
-
-        skyc = self.wcs.pixel_to_world(*self.guide_pixel)
-        return numpy.array([skyc.ra.deg, skyc.dec.deg])
-
-    @property
-    def solved(self):
-        """Was the frame solved?"""
-
-        return self.wcs is not None
+        return get_pointing(self.wcs, self.guide_pixel)
 
     @property
     def cameras(self):
@@ -368,23 +368,31 @@ class GuiderSolution(BaseSolution):
             log.warning("Missing pixel information. Default to central pixel.")
             guide_pixel = config["xz_full_frame"]
 
+        def get_float(key: str) -> float:
+            value = guider_data.get(key)
+            return numpy.nan if value is None else value
+
         return GuiderSolution(
             frameno=get_frameno(file),
             telescope=guider_data["TELESCOP"],
             solutions=solutions,
             guide_pixel=guide_pixel,
             wcs=wcs,
-            ra_off=guider_data["OFFRAMEA"] or numpy.nan,
-            dec_off=guider_data["OFFDEMEA"] or numpy.nan,
-            pa_off=guider_data["OFFPAMEA"] or numpy.nan,
-            axis0_off=guider_data["OFFA0MEA"] or numpy.nan,
-            axis1_off=guider_data["OFFA1MEA"] or numpy.nan,
+            ra_field=get_float("RAFIELD"),
+            dec_field=get_float("DECFIELD"),
+            pa_field=get_float("PAFIELD"),
+            ra_off=get_float("OFFRAMEA"),
+            dec_off=get_float("OFFDEMEA"),
+            pa_off=get_float("OFFPAMEA"),
+            axis0_off=get_float("OFFA0MEA"),
+            axis1_off=get_float("OFFA1MEA"),
             correction_applied=guider_data["CORRAPPL"],
             correction=[
                 guider_data["AX0CORR"],
                 guider_data["AX1CORR"],
                 guider_data["PACORR"],
             ],
+            guide_mode=guider_data["GUIDMODE"],
             guider_version=guiderv,
         )
 
@@ -396,6 +404,52 @@ class GuiderSolution(BaseSolution):
             return None
 
         return max([cs.solve_time or 0.0 for cs in self.solutions])
+
+    def to_dict(self) -> dict[str, Any]:
+        """Returns a row for the table of guider data."""
+
+        date_obs: str = ""
+        mjd: int | None = None
+        airmass: float | None = None
+
+        if len(self.solutions) > 0:
+            frame = self.solutions[0].to_framedata()
+            date_obs = frame.date_obs.isot
+            mjd = frame.sjd
+            airmass = frame.airmass
+
+        ra, dec = self.pointing
+
+        return {
+            "frameno": self.frameno,
+            "telescope": self.telescope,
+            "mjd": mjd,
+            "date_obs": date_obs,
+            "solved": self.solved,
+            "solve_time": self.solve_time,
+            "n_cameras_solved": self.n_cameras_solved,
+            "guide_mode": self.guide_mode,
+            "fwhm": self.fwhm,
+            "zero_point": self.zero_point,
+            "x_ff_pixel": self.guide_pixel[0],
+            "z_ff_pixel": self.guide_pixel[1],
+            "ra": ra,
+            "dec": dec,
+            "pa": self.pa,
+            "airmass": airmass,
+            "ra_field": self.ra_field,
+            "dec_field": self.dec_field,
+            "pa_field": self.pa_field,
+            "ra_off": self.ra_off,
+            "dec_off": self.dec_off,
+            "pa_off": self.pa_off,
+            "axis0_off": self.axis0_off,
+            "axis1_off": self.axis1_off,
+            "applied": self.correction_applied,
+            "ax0_applied": self.correction[0],
+            "ax1_applied": self.correction[1],
+            "rot_applied": self.correction[2],
+        }
 
 
 @dataclass(kw_only=True)
@@ -425,44 +479,43 @@ class FrameData:
 
         return self.solution.sources
 
-    def to_dataframe(self):
-        """Returns a dataframe with the `.FrameData` information."""
+    def to_dict(self) -> dict[str, Any]:
+        """Returns a row for the table of frame data."""
 
-        df = dataframe_from_model("FRAMEDATA")
-        pointing = self.solution.pointing
+        ra, dec = self.solution.pointing
 
-        bentempi = self.raw_header.get("BENTEMPI", numpy.nan)
-        bentempo = self.raw_header.get("BENTEMPO", numpy.nan)
-
-        new_row = {
+        return {
             "frameno": self.frameno,
+            "telescope": self.telescope,
+            "camera": self.camera,
             "mjd": self.sjd,
             "date_obs": self.date_obs.isot,
-            "camera": self.camera,
-            "telescope": self.telescope,
-            "exptime": numpy.float32(self.exptime),
-            "kmirror_drot": numpy.float32(self.kmirror_drot),
-            "focusdt": numpy.float32(self.focusdt),
-            "fwhm": numpy.float32(self.solution.fwhm),
-            "ra": numpy.float64(pointing[0]),
-            "dec": numpy.float64(pointing[1]),
-            "pa": numpy.float32(self.solution.pa),
-            "airmass": numpy.float32(self.airmass),
-            "zero_point": numpy.float32(self.solution.zero_point),
-            "stacked": bool(self.stacked),
-            "bentempi": numpy.float32(bentempi),
-            "bentempo": numpy.float32(bentempo),
-            "solved": bool(self.solution.solved),
+            "exptime": self.exptime,
+            "kmirror_drot": self.kmirror_drot,
+            "focusdt": self.focusdt,
+            "fwhm": self.solution.fwhm,
+            "ra": ra,
+            "dec": dec,
+            "pa": self.solution.pa,
+            "airmass": self.airmass,
+            "zero_point": self.solution.zero_point,
+            "bentempo": self.raw_header.get("BENTEMPO"),
+            "bentempi": self.raw_header.get("BENTEMPI"),
+            "stacked": self.stacked,
+            "solved": self.solution.solved,
             "wcs_mode": self.solution.wcs_mode,
             "is_focus_sweep": self.solution.is_focus_sweep,
         }
-        df.loc[0, list(new_row)] = list(new_row.values())
-
-        return df
 
 
-class CoAddWarningsMixIn:
-    """Methods to calculate warnings for co-added data classes."""
+def framedata_to_dataframe(frames: Sequence[FrameData]) -> polars.DataFrame:
+    """Returns a data frame with a row for each `.FrameData`."""
+
+    return dataframe_from_model("FRAMEDATA", [frame.to_dict() for frame in frames])
+
+
+class CoAddMixIn:
+    """Methods common to the co-added data classes."""
 
     if TYPE_CHECKING:
         # Defined by the classes that use the mix-in.
@@ -472,8 +525,14 @@ class CoAddWarningsMixIn:
         @property
         def fwhm(self) -> float: ...
 
-        @property
-        def sources(self) -> pandas.DataFrame | None: ...
+        def frame_data(self) -> polars.DataFrame: ...
+
+    def airmass(self) -> float:
+        """Returns the average airmass of the guide sequence."""
+
+        airmass = to_valid_array(self.frame_data()["airmass"])
+
+        return float(numpy.mean(airmass)) if len(airmass) > 0 else numpy.nan
 
     def transp_warning(self):
         """Determines whether to raise a transparency warning."""
@@ -488,62 +547,40 @@ class CoAddWarningsMixIn:
         else:
             return self.zero_point > (nominal_zp + zp_overmag_warning)
 
-    def fwhm_warning(self):
-        """Determines whether to raise a transparency warning."""
+    def fwhm_warning(self) -> bool:
+        """Determines whether to raise a FWHM warning."""
 
         # Similarly, for FWHM we raise a warning if the co-added FWHM
         # is > factor * median FWHM. This may indicate that there was a jump
         # during guiding.
-        if numpy.isnan(self.zero_point):
-            return True
-        elif self.sources is None or len(self.sources) == 0:
+        frames_fwhm = to_valid_array(self.frame_data()["fwhm"])
+        if numpy.isnan(self.fwhm) or len(frames_fwhm) == 0:
             return False
-        else:
-            fwhm_factor_warn = config["coadds"]["warnings"]["fwhm_factor_warning"]
-            sources_fwhm = self.sources.loc[self.sources.valid == 1, "fwhm"].dropna()
-            if len(sources_fwhm) == 0:
-                return False
-            perc_25 = numpy.percentile(sources_fwhm, 25)
-            return self.fwhm > perc_25 * fwhm_factor_warn
+
+        fwhm_factor_warn = config["coadds"]["warnings"]["fwhm_factor_warning"]
+        median_fwhm = float(numpy.median(frames_fwhm))
+
+        return self.fwhm > median_fwhm * fwhm_factor_warn
 
 
 @dataclass(kw_only=True)
-class CoAdd_CameraSolution(CameraSolution, CoAddWarningsMixIn):
+class CoAdd_CameraSolution(CameraSolution, CoAddMixIn):
     """A camera solution for a co-added frame."""
 
     path: pathlib.Path = pathlib.Path("")
     coadd_image: ARRAY_2D_F32 | None = None
-    frames: list[FrameData] | None = None
-    sources: pandas.DataFrame | None = None
+    frames: list[FrameData] = field(default_factory=list)
     sigmaclip: bool = False
     sigmaclip_sigma: float | None = None
 
-    def airmass(self):
-        """Returns the average airmass of the guide sequence."""
+    def frame_data(self) -> polars.DataFrame:
+        """Returns a data frame with the data for each frame."""
 
-        fd = self.frame_data()
-
-        return float(numpy.mean(fd.airmass))
-
-    def frame_data(self):
-        """Returns a Pandas data frame from a list of `.FrameData`."""
-
-        if self.frames is None:
-            return dataframe_from_model("FRAMEDATA")
-
-        fd_dfs: list[pandas.DataFrame] = []
-        for fd in self.frames:
-            fd_dfs.append(fd.to_dataframe())
-
-        df = pandas.concat(fd_dfs, axis=0, ignore_index=True)
-        df = df.sort_values(["frameno", "camera"])
-        df.reset_index(drop=True, inplace=True)
-
-        return df
+        return framedata_to_dataframe(self.frames).sort("frameno", "camera")
 
 
 @dataclass(kw_only=True)
-class GlobalSolution(BaseSolution, CoAddWarningsMixIn):
+class GlobalSolution(BaseSolution, CoAddMixIn):
     """A global solution from co-added frames."""
 
     coadd_solutions: list[CoAdd_CameraSolution]
@@ -561,86 +598,16 @@ class GlobalSolution(BaseSolution, CoAddWarningsMixIn):
     def sources(self):
         """Concatenates sources from the co-added solutions."""
 
-        return pandas.concat(
-            [cs.sources for cs in self.coadd_solutions if cs.sources is not None],
-            axis=0,
-        )
+        return concat_sources(self.coadd_solutions)
 
-    @property
-    def pointing(self) -> npt.NDArray[numpy.float64]:
-        """Returns the camera pointing at its central pixel."""
+    def frame_data(self) -> polars.DataFrame:
+        """Returns a data frame with the data for each frame of all the cameras."""
 
-        if not self.wcs:
-            return numpy.array([numpy.nan, numpy.nan])
+        frames = [frame for cs in self.coadd_solutions for frame in cs.frames]
+        return framedata_to_dataframe(frames).sort("frameno", "camera")
 
-        skyc = self.wcs.pixel_to_world(*config["xz_full_frame"])
-        return numpy.array([skyc.ra.deg, skyc.dec.deg])
+    def guider_data(self) -> polars.DataFrame:
+        """Returns a data frame with the data for each guider solution."""
 
-    def airmass(self):
-        """Returns the average airmass of the guide sequence."""
-
-        fd = self.frame_data()
-
-        return float(numpy.mean(fd.airmass))
-
-    def frame_data(self):
-        """Concatenates the frame data and returns a Pandas data frame."""
-
-        frame_data = pandas.concat([cs.frame_data() for cs in self.coadd_solutions])
-        frame_data.sort_values(["frameno", "camera"], inplace=True)
-
-        return frame_data
-
-    def guider_data(self):
-        """Constructs a data frame with guider data."""
-
-        df = dataframe_from_model("GUIDERDATA_FRAME")
-
-        for ii, gs in enumerate(self.guider_solutions):
-            pa = get_crota2(gs.wcs) if gs.wcs is not None else numpy.nan
-            pointing = gs.pointing
-
-            date_obs: str = ""
-            mjd: int | NAType = pandas.NA
-
-            if len(gs.solutions) > 0:
-                date_obs = gs.solutions[0].date_obs.isot
-                mjd = get_sjd("LCO", gs.solutions[0].date_obs.to_datetime())
-                airmass = gs.solutions[0].to_framedata().airmass
-
-            new_row = {
-                "frameno": gs.frameno,
-                "telescope": gs.telescope,
-                "mjd": mjd,
-                "date_obs": date_obs,
-                "fwhm": numpy.float32(gs.fwhm),
-                "pa": numpy.float32(pa),
-                "zero_point": numpy.float32(gs.zero_point),
-                "solved": bool(gs.solved),
-                "solve_time": numpy.float32(gs.solve_time),
-                "n_cameras_solved": int(gs.n_cameras_solved),
-                "guide_mode": gs.guide_mode,
-                "x_ff_pixel": numpy.float32(gs.guide_pixel[0]),
-                "z_ff_pixel": numpy.float32(gs.guide_pixel[1]),
-                "ra": numpy.float64(pointing[0]),
-                "dec": numpy.float64(pointing[1]),
-                "airmass": numpy.float32(airmass),
-                "ra_field": numpy.float64(gs.ra_field),
-                "dec_field": numpy.float64(gs.dec_field),
-                "pa_field": numpy.float32(gs.pa_field),
-                "ra_off": numpy.float32(gs.ra_off),
-                "dec_off": numpy.float32(gs.dec_off),
-                "pa_off": numpy.float32(gs.pa_off),
-                "axis0_off": numpy.float32(gs.axis0_off),
-                "axis1_off": numpy.float32(gs.axis1_off),
-                "applied": bool(gs.correction_applied),
-                "ax0_applied": numpy.float32(gs.correction[0]),
-                "ax1_applied": numpy.float32(gs.correction[1]),
-                "rot_applied": numpy.float32(gs.correction[2]),
-            }
-            df.loc[ii, list(new_row)] = list(new_row.values())
-
-        df = df.sort_values(["frameno"])
-        df.reset_index(drop=True, inplace=True)
-
-        return df
+        rows = [solution.to_dict() for solution in self.guider_solutions]
+        return dataframe_from_model("GUIDERDATA_FRAME", rows).sort("frameno")
