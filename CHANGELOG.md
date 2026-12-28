@@ -1,5 +1,15 @@
 # Changelog
 
+## Next release
+
+### ⚙️ Engineering
+
+* Add `AGENTS.md` with instructions for AI agents.
+* Declare `click` and `packaging` as dependencies, split the development dependencies in groups, and fix all the errors reported by `ty`.
+* Check types in CI, and use the locked versions of the dependencies in all the workflows.
+* Build the documentation with Python 3.13.
+
+
 ## 0.9.0 - December 27, 2026
 
 ### ✨ Improved

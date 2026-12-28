@@ -1,0 +1,123 @@
+# AGENTS.md
+
+## Mission
+
+`lvmguider` acquires fields, guides, and focuses the telescopes of the SDSS-V Local Volume Mapper (LVM) at Las Campanas Observatory. It has two main parts:
+
+- The guider, a [CLU](https://github.com/sdss/clu) AMQP actor. There is one instance per telescope (`lvm.sci.guider`, `lvm.spec.guider`, `lvm.skye.guider`, and `lvm.skyw.guider`). It exposes the autoguider (AG) cameras, extracts sources, determines an astrometric solution, and corrects the position of the telescope and the k-mirror.
+- The co-adds, which combine the AG frames taken during a spectrograph exposure, measure their quality, and load the results to the database. They run in a separate process (`lvmguider coadds-watch`).
+
+The guider is an `asyncio` application that moves telescopes every few seconds during the night, often without anybody watching. Correctness and safety matter more than convenience.
+
+Keep changes small, correct, and consistent with the existing architecture. Prefer the least invasive fix that preserves the behaviour of the actor, the files, and the CLI.
+
+## Project structure
+
+- `src/lvmguider/__init__.py` — Version, logger, and the global configuration (`config`). When the actor starts, its configuration file is merged into this object.
+- `src/lvmguider/__main__.py` — The `lvmguider` command line interface (`click`).
+- `src/lvmguider/actor/` — The actor (`actor.py`), which keeps the status, and its commands (`commands/`, one module per command or group of commands). New commands must be imported in `actor/__init__.py`.
+- `src/lvmguider/guider.py` — The `Guider` class. `guide_one()` runs one iteration of acquisition or guiding.
+- `src/lvmguider/cameras.py` — The `Cameras` class: exposes the cameras, extracts the sources, and updates the files.
+- `src/lvmguider/focus.py` — The `Focuser` class: focus sweeps and focus as a function of temperature.
+- `src/lvmguider/maskbits.py` — `GuiderStatus`, the bits of the status of the guider.
+- `src/lvmguider/extraction.py` — Source extraction and FWHM, using `sep`.
+- `src/lvmguider/astrometrynet.py` — Wrapper for the `solve-field` command from astrometry.net.
+- `src/lvmguider/transformations.py` — Coordinate transformations (AG camera to full frame, RA/Dec to motor axes) and astrometric solutions using astrometry.net or Gaia.
+- `src/lvmguider/dataclasses.py` — Containers for the solutions and the data of the frames, which also read them from files.
+- `src/lvmguider/coadd.py`, `src/lvmguider/plotting.py` — Co-added frames and their QA plots.
+- `src/lvmguider/tools.py` — Helpers for files, the database, photometry, and staggering the exposures.
+- `src/lvmguider/etc/` — Default configuration (`lvmguider.yml`), and the names, types, and descriptions of the FITS keywords and table columns (`datamodel.yml`).
+- `scripts/` — Standalone operational scripts (not part of the package). They process everything in `/data` and write to the database.
+- `tests/` — `pytest` tests.
+- `typings/` — Minimal stubs, used by `ty`, for packages without usable types (`astropy`, `sep`).
+- `docker/` — Image used to deploy the actors. It installs the versions in `uv.lock`, and includes astrometry.net.
+- `docs/sphinx/` — Sphinx documentation.
+- `pyproject.toml` — Package configuration, dependencies, and `ruff`, `ty`, and `pytest` settings. Dependencies are managed with `uv` (`uv.lock`).
+
+## Interfaces and external services
+
+- The actor commands `lvm.<telescope>.agcam` (cameras, from `lvmcam`), `.pwi` (telescope), `.km` (k-mirror), `.foc` (focuser), and `.telemetry` (bench temperature).
+- [`lvmgort`](https://github.com/sdss/lvmgort) sends commands to the guider and depends on their names, options, and keywords, and on the bits of `GuiderStatus`.
+- `lvmcam` writes the raw frames, `/data/agcam/<SJD>/lvm.<telescope>.agcam.<camera>_<frameno>.fits`, with the extensions `RAW` and `PROC`. The guider updates `PROC` and writes the sources as `.parquet`, and `lvm.<telescope>.guider_<frameno>.fits`. The frame numbers restart every night.
+- The co-adds are written to `/data/agcam/<SJD>/coadds`. The data reduction pipeline ([`lvmdrp`](https://github.com/sdss/lvmdrp)) reads them.
+- The `lvmopsdb` and `catalogdb` schemas (PostgreSQL) store the measurements and the Gaia sources. Each solved frame queries Gaia.
+- astrometry.net needs `solve-field` in the path and index files in `/data/astrometrynet`.
+
+## Working rules
+
+- Preserve backwards compatibility of the actor commands and keywords, the configuration, the names, keywords, and columns of the files, and the database tables unless a task explicitly requires a breaking change.
+- New FITS keywords and table columns must be added to `src/lvmguider/etc/datamodel.yml`. New columns also need a change in the database, which is done outside this repository.
+- Never change the logic that moves the telescope, the k-mirror, or the focuser (offsets and their sign, PID terms, limits, tolerances, transitions between acquisition and guiding, retries) without calling it out explicitly.
+- The k-mirror cannot apply negative corrections. Rotation is applied before, and not at the same time as, the RA/Dec correction, except in the first iteration. This is deliberate.
+- Each telescope runs its own actor with its own process and configuration. They only share the clock, which is used to stagger the exposures. Keep the code working for the four telescopes: `spec` has a single camera and no k-mirror corrections in the co-adds.
+- Do not hardcode values that belong in the configuration, such as thresholds, tolerances, and paths.
+- Do not block the event loop. Run blocking or CPU-heavy work with `run_in_executor()`. Functions that run in an executor cannot use the actor or the command.
+- Setting `actor.status` outputs the status; `actor._status` changes it silently. Use the latter for the intermediate steps when changing several bits.
+- Pixel conventions are not uniform (`sep`, astrometry.net, and FITS WCS). Check the comments and the tests before changing an offset of 0.5 or 1 pixels.
+- Do not run code that connects to the actors or the database, or the scripts in `scripts/`, unless explicitly asked. At the observatory it controls real hardware.
+- Avoid unrelated refactors or broad cleanup in the same patch.
+- Add or update tests for any bug fix or feature change that affects runtime behaviour. Tests must not require RabbitMQ, a database, astrometry.net, `/data`, or any hardware.
+- New and changed code should aim for full test coverage. This is not a blocking requirement, but the coverage should not decrease.
+- Keep tests fast and independent of each other. Mock long waits.
+- The tests follow the same formatting, linting, and type checking rules as the package. Do not exclude `tests/` from `ruff` or `ty`.
+- Match the surrounding style and naming conventions of the file being edited.
+- New Python files start with the same header as the existing files, followed by `from __future__ import annotations`.
+- `lvmguider` requires Python 3.12 or newer, and is tested up to Python 3.15.
+- Add dependencies with `uv add` (or `uv add --group <group>`) and keep `uv.lock` in sync. Declare the packages that are imported directly: the image does not include the development dependencies, which can hide that one is missing. Do not upgrade unrelated packages in the lockfile, since those are the versions that are deployed.
+- In actor commands and in the code that they run, report to the user through the command (`command.info()`, `command.warning()`, `command.fail()`, etc.) Elsewhere use `lvmguider.log`.
+
+### Git and GitHub workflow
+
+- Do not commit or push anything without explicit permission.
+- Unless explicitly asked, commit the changes directly to main, but do not commit and push in one action, since the user may change their mind and want to open a PR with the just committed changes.
+- Try to follow the 72/80 rule for commit messages. It's OK to go a bit over 72 (but ideally no more than 80 characters) if necessary for clarity.
+- Keep PR titles reasonably short (ideally no more than 60 characters but more if needed for clarity).
+- Use the `gh` CLI for all GitHub interactions.
+- When asked to work on an issue, assign it to the user, and create a branch prefixed with the type and issue number (for example `fix/42-short-description` or `feat/42-short-description`).
+- Reference the issue number in commit messages, and include `Closes #42` (or `Fixes #42`) in the PR description so that GitHub links and closes the issue on merge.
+- Pushing to `main` updates the `latest` image, and pushing to a PR builds an image with the name of the branch, which can be used to test it on site.
+
+### Maintaining the CHANGELOG.md file
+
+- The second level header is the release version, in the format `## <version> - <release-date>` (for example `## 0.9.0 - December 27, 2026`). Possible subsections, in this order, are:
+  - `### 💥 Breaking changes` for breaking changes.
+  - `### 🚀 New` for new features.
+  - `### ✨ Improved` for improvements on existing features.
+  - `### 🔧 Fixed` for bug fixes.
+  - `### ⚙️ Engineering` for behind-the-scenes changes that do not affect the user (packaging, linting, build system, etc.)
+- Changes to the currently untagged version go under `## Next release`.
+- Use `*` for the list items, as in the rest of the file.
+- When opening a PR for a change, the change must be preceded by a link to the PR in the format `* [#<PR-number>](https://github.com/sdss/lvmguider/pull/<PR-number>): <text describing the change>`. Use full links, not bare `#<PR-number>` references. If a change comes from several PRs, link all of them, separated by commas.
+- If a PR has multiple changes in the same subsection, list the PR once followed by a nested list with one sub-item per change.
+- Keep the entries short, with items with PR numbers on top and ordered by PR.
+- Always keep the Markdown files properly formatted and linted. Do not hard-wrap lines.
+
+### Tagging
+
+- When asked to tag, always confirm with the user if you do not receive a tag version or a semantic part to update (for example `Tag a new minor version`). The tag name should NOT be prefixed by a `v`. Update the version in `pyproject.toml` (and `uv.lock`), and update `CHANGELOG.md` by converting the `Next release` section to the released format. Commit as `Release <version>`.
+- After tagging and pushing, bump the version to the next alpha release using PEP 440 format (e.g., from `0.9.0` bump to `0.9.1a1`) with a commit message `Bump version to <version>`. Do not add the `Next release` header in the `CHANGELOG` until the first change.
+- Pushing a tag triggers the release workflow, which creates the GitHub release from `CHANGELOG.md` and publishes the package to PyPI, and the Docker workflow, which builds the image with that tag. The release workflow does not accept alpha, beta, or release candidate versions.
+
+## Validation commands
+
+Install the package and the development dependencies with `uv sync`. Then run the smallest relevant validation for the scope of the change. Typical commands:
+
+- `uv run pytest` (add `-n 4` to run the tests in parallel, and `--no-cov` to disable coverage)
+- `uv run ruff check .`
+- `uv run ruff format --check .`
+- `uv run ty check`
+- `uv run sphinx-build -b html docs/sphinx docs/sphinx/_build/html` (if the documentation changed)
+
+If a `ty` diagnostic cannot be fixed, silence it on that line with `# ty: ignore[<rule>]` and a comment explaining why.
+
+## Before finishing
+
+- Verify the relevant checks pass before claiming completion.
+- Summarise the verification commands and outcomes in the final response.
+- Keep commit messages and PR summaries focused on the behaviour that changed.
+
+## Communication expectations
+
+- Be explicit about assumptions when something is ambiguous.
+- Call out risk or edge cases when a fix changes observable behaviour, especially anything that moves the telescopes or changes the files and the database.
+- If a task is blocked by missing context, ask for the required information instead of guessing.

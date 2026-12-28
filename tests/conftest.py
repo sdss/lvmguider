@@ -35,7 +35,8 @@ actor_config = {
 async def actor():
     _actor = LVMGuiderActor.from_config(actor_config)
 
-    _actor = await setup_test_actor(_actor)
+    # clu types this argument as an actor that implements all the protocols.
+    _actor = await setup_test_actor(_actor)  # ty: ignore[invalid-argument-type]
 
     yield _actor
 
