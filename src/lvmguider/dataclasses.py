@@ -464,9 +464,16 @@ class FrameData:
 class CoAddWarningsMixIn:
     """Methods to calculate warnings for co-added data classes."""
 
-    zero_point: float
-    fwhm: float
-    sources: pandas.DataFrame | None
+    if TYPE_CHECKING:
+        # Defined by the classes that use the mix-in.
+        @property
+        def zero_point(self) -> float: ...
+
+        @property
+        def fwhm(self) -> float: ...
+
+        @property
+        def sources(self) -> pandas.DataFrame | None: ...
 
     def transp_warning(self):
         """Determines whether to raise a transparency warning."""
