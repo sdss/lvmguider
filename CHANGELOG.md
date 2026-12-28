@@ -8,6 +8,7 @@
 * Declare `click` and `packaging` as dependencies, split the development dependencies in groups, and fix all the errors reported by `ty`.
 * Check types in CI, and use the locked versions of the dependencies in all the workflows.
 * Build the documentation with Python 3.13.
+* Add a test suite that runs the guider and the co-adds against a simulated telescope. Tests for known bugs are marked as expected failures.
 
 
 ## 0.9.0 - December 27, 2026

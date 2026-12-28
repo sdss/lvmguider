@@ -28,7 +28,7 @@ Keep changes small, correct, and consistent with the existing architecture. Pref
 - `src/lvmguider/tools.py` — Helpers for files, the database, photometry, and staggering the exposures.
 - `src/lvmguider/etc/` — Default configuration (`lvmguider.yml`), and the names, types, and descriptions of the FITS keywords and table columns (`datamodel.yml`).
 - `scripts/` — Standalone operational scripts (not part of the package). They process everything in `/data` and write to the database.
-- `tests/` — `pytest` tests.
+- `tests/` — `pytest` tests, which run the real code against a simulated telescope (see [Tests](#tests)).
 - `typings/` — Minimal stubs, used by `ty`, for packages without usable types (`astropy`, `sep`).
 - `docker/` — Image used to deploy the actors. It installs the versions in `uv.lock`, and includes astrometry.net.
 - `docs/sphinx/` — Sphinx documentation.
@@ -98,11 +98,23 @@ Keep changes small, correct, and consistent with the existing architecture. Pref
 - After tagging and pushing, bump the version to the next alpha release using PEP 440 format (e.g., from `0.9.0` bump to `0.9.1a1`) with a commit message `Bump version to <version>`. Do not add the `Next release` header in the `CHANGELOG` until the first change.
 - Pushing a tag triggers the release workflow, which creates the GitHub release from `CHANGELOG.md` and publishes the package to PyPI, and the Docker workflow, which builds the image with that tag. The release workflow does not accept alpha, beta, or release candidate versions.
 
+## Tests
+
+The tests run the real code against a simulation of everything that is outside of the package, in `tests/simulation.py`: the sky (`Sky`, with stars and the errors in the pointing, rotation, and focus of the telescope), the actors (`SimulatedLVM`, which moves the simulated telescope and writes the frames), `solve-field` (`SolveField`), and the database (`SimulatedDatabase`, which uses SQLite). Prefer changing the state of the simulation (for example, `sky.ra_error = 20`, `sky.cloudy = True`, or `lvm.failures["pwi offset"] = 1`) to patching the internals of a function.
+
+- `tests/conftest.py` defines the fixtures. Those that isolate the tests are always used: there is no network, `/data` is a temporary directory, the configuration is restored, and time is simulated. `asyncio.sleep()` returns immediately but the clock advances.
+- `actor` is a guider actor connected to the simulation. Send it commands with `command = await actor.invoke_mock_command("guide 85 -50 --one")` and wait for them with `await command`. `command` is a simpler replacement to call methods directly.
+- `exposure` is a copy of the frames taken during a spectrograph exposure, and `coadded` the result of co-adding them. The latter is shared: do not modify it.
+- The simulated actors and database are written from their use in this package. If the commands, keywords, or tables of the real ones change, the tests will not notice.
+
+Tests that describe the correct behaviour but fail due to a known bug are marked with `@bug("reason")`, from `tests/markers.py`. It is a strict `xfail`: when the bug is fixed the test fails until the mark is removed, so remove it in the same change. Use `uv run pytest -rx` to list the known bugs, and `--runxfail` to run them as normal tests and see how they fail. Do not write a passing test for a behaviour that is known to be wrong. Comments that start with `Behaviour decision` indicate that the current behaviour is tested but it may not be intended.
+
 ## Validation commands
 
 Install the package and the development dependencies with `uv sync`. Then run the smallest relevant validation for the scope of the change. Typical commands:
 
-- `uv run pytest` (add `-n 4` to run the tests in parallel, and `--no-cov` to disable coverage)
+- `uv run pytest -n 4 --dist loadgroup` (add `--no-cov` to disable coverage; `loadgroup` keeps the tests of the co-adds in the same worker, since their data is slow to create)
+- `uv run pytest -rx` (lists the known bugs)
 - `uv run ruff check .`
 - `uv run ruff format --check .`
 - `uv run ty check`

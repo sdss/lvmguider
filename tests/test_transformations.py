@@ -1,0 +1,284 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+#
+# @Author: José Sánchez-Gallego (gallegoj@uw.edu)
+# @Date: 2026-12-27
+# @Filename: test_transformations.py
+# @License: BSD 3-clause (http://www.opensource.org/licenses/BSD-3-Clause)
+
+from __future__ import annotations
+
+import datetime
+
+from typing import TYPE_CHECKING
+
+import numpy
+import pandas
+import pytest
+from astropy.coordinates import FK5, AltAz, EarthLocation, SkyCoord
+from astropy.time import Time
+from astropy.wcs import WCS
+
+from lvmguider import config as lvmguider_config
+from lvmguider import transformations as tr
+
+from .markers import bug
+from .simulation import CAMERA_GEOMETRY, Sky, tan_wcs
+
+
+if TYPE_CHECKING:
+    import pathlib
+
+    from .simulation import SimulatedDatabase, SimulatedLVM, SolveField
+
+
+DATE = datetime.datetime(2026, 1, 15, 3, tzinfo=datetime.UTC)
+SITE = EarthLocation(lon=-70.70166667, lat=-29.00333333, height=2282.0)
+
+CORNERS = numpy.array([[0.0, 0.0], [800.0, 550.0], [1600.0, 1100.0], [100.0, 900.0]])
+
+
+@pytest.mark.parametrize("camera", CAMERA_GEOMETRY)
+def test_ag_to_full_frame(camera: str):
+    telescope, name = camera.split("-")
+    expected = Sky(telescope).camera_to_full_frame(name, CORNERS)
+
+    locs, (theta, shift_x, shift_z) = tr.ag_to_full_frame(camera, CORNERS)
+
+    numpy.testing.assert_allclose(locs, expected, atol=1e-6)
+    assert (numpy.degrees(theta), shift_x, shift_z) == CAMERA_GEOMETRY[camera]
+
+
+def test_ag_to_full_frame_custom():
+    locs, _ = tr.ag_to_full_frame("sci-e", CORNERS, rot_shift=(0, 10, 20))
+
+    numpy.testing.assert_allclose(locs, CORNERS + [10, 20])
+
+
+@bug("the rotation is applied in the same direction as in ag_to_full_frame")
+def test_full_frame_to_ag():
+    locs, _ = tr.ag_to_full_frame("sci-e", CORNERS)
+
+    numpy.testing.assert_allclose(
+        tr.full_frame_to_ag("sci-e", locs), CORNERS, atol=1e-6
+    )
+
+
+@pytest.mark.parametrize(
+    "ra,dec", [(85, -50), (60, -10), (120, 20), (40, -70), (100, -28)]
+)
+def test_radec2azel(ra: float, dec: float):
+    time = Time(DATE, location=SITE)
+
+    # The function expects coordinates of the date and ignores the refraction. The
+    # tolerance is for the nutation and the aberration.
+    coords = SkyCoord(ra, dec, unit="deg", frame=FK5(equinox=time))
+    altaz = coords.transform_to(AltAz(obstime=time, location=SITE))
+
+    lst = time.sidereal_time("mean").deg
+    az, el = tr.radec2azel(ra, dec, lst)
+
+    assert el == pytest.approx(altaz.alt.deg, abs=0.02)
+    assert (az - altaz.az.deg) * numpy.cos(numpy.radians(el)) == pytest.approx(
+        0, abs=0.02
+    )
+
+
+@pytest.mark.parametrize("az", [10, 90, 170, 190, 270, 350])
+@pytest.mark.parametrize("el", [30, 60, 85])
+def test_azel2sazsel(az: float, el: float):
+    # Unit vector towards the north, east, and zenith.
+    north = numpy.cos(numpy.radians(el)) * numpy.cos(numpy.radians(az))
+    east = numpy.cos(numpy.radians(el)) * numpy.sin(numpy.radians(az))
+    up = numpy.sin(numpy.radians(el))
+
+    saz, sel = tr.azel2sazsel(az, el)
+
+    # The first axis points to the north. The second one is measured from it.
+    assert saz == pytest.approx(numpy.degrees(numpy.arctan2(east, up)))
+    assert sel == pytest.approx(-numpy.degrees(numpy.arcsin(north)))
+
+
+def test_delta_radec2mot_axis():
+    reference, new = (85.0, -50.0), (85.01, -50.02)
+    lst = Time(DATE, location=SITE).sidereal_time("mean").deg
+
+    saz0, sel0 = tr.azel2sazsel(*tr.radec2azel(*reference, lst))
+    saz1, sel1 = tr.azel2sazsel(*tr.radec2azel(*new, lst))
+
+    delta = tr.delta_radec2mot_axis(*reference, *new, date=DATE)
+    expected = (3600 * (saz1 - saz0), 3600 * (sel1 - sel0))
+    assert delta == pytest.approx(expected)
+    assert tr.delta_radec2mot_axis(*reference, *reference) == (0, 0)
+
+    # The length of the offset on the sky does not change.
+    offset = numpy.array([36 * numpy.cos(numpy.radians(50.01)), 72])
+    length = numpy.hypot(delta[0] * numpy.cos(numpy.radians(sel0)), delta[1])
+    assert length == pytest.approx(numpy.hypot(*offset), rel=1e-3)
+
+
+@pytest.mark.parametrize("angle", [10, 90, 180, 270, 359])
+def test_get_crota2(angle: float):
+    wcs = tan_wcs(85, -50, angle, (800, 550))
+    assert tr.get_crota2(wcs) == pytest.approx(angle)
+
+    # When a WCS with a CD matrix is stored it becomes PC, with CDELT=1.
+    assert tr.get_crota2(WCS(wcs.to_header())) == pytest.approx(angle)
+
+
+def test_get_crota2_keyword():
+    wcs = WCS(naxis=2)
+    wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    wcs.wcs.crota = [0, 30]
+
+    assert tr.get_crota2(wcs) == 30
+
+
+def test_get_crota2_zero():
+    # Behaviour decision: a field that is not rotated returns 360.
+    assert tr.get_crota2(tan_wcs(85, -50, 0, (800, 550))) == 360
+
+
+@bug("PC is multiplied by the CDELT of the other axis")
+def test_get_crota2_pc_cdelt():
+    sin, cos = numpy.sin(numpy.radians(30)), numpy.cos(numpy.radians(30))
+
+    wcs = WCS(naxis=2)
+    wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    wcs.wcs.cdelt = [-1 / 3600, 1 / 3600]
+    wcs.wcs.pc = [[cos, sin], [-sin, cos]]
+
+    assert tr.get_crota2(wcs) == pytest.approx(30)
+
+
+def create_sources(sky: Sky, camera: str = "east") -> tuple[pandas.DataFrame, WCS]:
+    """Detections for the stars in a camera, and a WCS with which they match."""
+
+    pixels = sky.pixels(camera)[:20]
+    sources = pandas.DataFrame(pixels, columns=["x", "y"])
+    sources["flux"] = 100.0
+
+    # match_with_gaia adds 0.5 to the pixels from a WCS.
+    wcs = sky.camera_wcs(camera)
+    wcs.wcs.crpix = wcs.wcs.crpix - 0.5
+
+    return sources, wcs
+
+
+def test_match_with_gaia(sky: Sky, database: SimulatedDatabase):
+    sources, wcs = create_sources(sky)
+    sources["x"] += numpy.where(sources.index == 3, 10, 0)  # Too far
+
+    matched, n_matches = tr.match_with_gaia(wcs, sources, concat=True)
+
+    assert n_matches == 19
+    assert len(matched) == 20
+    assert numpy.isnan(matched.source_id[3])
+
+    expected = sky.stars.source_id.iloc[:20].drop(3)
+    assert matched.source_id.dropna().tolist() == expected.tolist()
+
+    # The coordinates have single precision, which is about 0.2 arcsec.
+    assert matched.match_sep.max() < 0.4
+
+    matches, n_matches = tr.match_with_gaia(wcs, sources, max_separation=20)
+    assert n_matches == len(matches) == 20
+    assert matches.match_sep[3] == pytest.approx(10.09, abs=0.4)
+    assert "x" not in matches
+
+
+def test_match_with_gaia_proper_motion(sky: Sky):
+    sources, wcs = create_sources(sky)
+
+    # Move the stars to their positions in 2016, 10.04 years before the test.
+    years = 10.04
+    gaia = sky.stars.copy()
+    gaia["pmra"], gaia["pmdec"] = 3000.0, -2000.0
+    gaia["ra"] -= 3 * years / 3600 / numpy.cos(numpy.radians(gaia.dec))
+    gaia["dec"] += 2 * years / 3600
+
+    _, n_matches = tr.match_with_gaia(wcs, sources, gaia_sources=gaia)
+    assert n_matches == 20
+
+    _, n_matches = tr.match_with_gaia(
+        wcs, sources, gaia_sources=gaia.assign(pmra=numpy.nan)
+    )
+    assert n_matches < 5
+
+
+def test_wcs_from_gaia(sky: Sky):
+    sources, _ = create_sources(sky)
+    sources["ra_epoch"] = sky.stars.ra.iloc[:20]
+    sources["dec_epoch"] = sky.stars.dec.iloc[:20]
+    sources.loc[5, "ra_epoch"] = numpy.nan
+
+    wcs = tr.wcs_from_gaia(sources)
+
+    # The first pixel is zero, as in the detections.
+    ra, dec = wcs.wcs_pix2world(*CORNERS.T, 0)
+    ra0, dec0 = sky.camera_wcs("east").wcs_pix2world(*CORNERS.T, 0)
+    numpy.testing.assert_allclose(ra, ra0, atol=0.01 / 3600)
+    numpy.testing.assert_allclose(dec, dec0, atol=0.01 / 3600)
+
+    renamed = sources.rename(columns={"x": "x_ff", "y": "z_ff"})
+    assert tr.wcs_from_gaia(renamed, ["x_ff", "z_ff"]).wcs.compare(wcs.wcs, 0, 1e-6)
+
+    with pytest.raises(RuntimeError, match="Insufficient number of Gaia matches"):
+        tr.wcs_from_gaia(sources.iloc[:4])
+
+
+@pytest.mark.parametrize("from_file", [True, False])
+def test_solve_camera(
+    lvm: SimulatedLVM,
+    sky: Sky,
+    solve_field: SolveField,
+    tmp_path: pathlib.Path,
+    from_file: bool,
+):
+    file = lvm.write_frame("east", 1)
+    source = file if from_file else tr.extract_sources(file)
+
+    solution = tr.solve_camera_with_astrometrynet(
+        source,
+        85.0,
+        -50.0,
+        solve_locs_kwargs={"output_root": str(lvm.path / "astrometry" / file.stem)},
+    )
+
+    assert solution.solved
+    assert len(solve_field.calls) == 1
+
+    options = solve_field.calls[0].split()
+    expected = {
+        "--ra": 85,
+        "--dec": -50,
+        "--radius": 3,
+        "--width": 1600,
+        "--height": 1100,
+        "--scale-low": 0.9,
+        "--scale-high": 1.1,
+    }
+    for option, value in expected.items():
+        assert float(options[options.index(option) + 1]) == pytest.approx(value)
+
+
+def test_solve_camera_unsolved(lvm: SimulatedLVM, solve_field: SolveField):
+    solve_field.fail()
+    file = lvm.write_frame("east", 1)
+
+    assert not tr.solve_camera_with_astrometrynet(file, 85, -50).solved
+
+
+@bug("the limits of the scale are wrong if their mean is not one")
+def test_solve_locs_scale(lvm: SimulatedLVM, solve_field: SolveField):
+    lvmguider_config["astrometrynet"].update(
+        {"pixel_scale_lo": 1.0, "pixel_scale_hi": 1.2}
+    )
+    tr.solve_camera_with_astrometrynet(lvm.write_frame("east", 1), 85, -50)
+
+    options = solve_field.calls[0].split()
+    limits = [
+        float(options[options.index(name) + 1])
+        for name in ["--scale-low", "--scale-high"]
+    ]
+    assert limits == pytest.approx([1.0, 1.2])
