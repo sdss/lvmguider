@@ -4,6 +4,7 @@
 
 ### 🔧 Fixed
 
+* [#45](https://github.com/sdss/lvmguider/pull/45): Create the summary files of the night if the exposure number is larger than 32767. The type of the `spec_frameno` column is now `Int32`.
 * [#46](https://github.com/sdss/lvmguider/pull/46): Do not delete the rows of other nights with the same frame number when loading data to `agcam_frame`, and do not duplicate the rows of the second camera when a frame is updated. The existing rows are kept if the new ones cannot be loaded.
 
 ### ⚙️ Engineering
