@@ -351,10 +351,10 @@ class Guider:
             sep_reached = guider_solution.separation < self.guide_tolerance
 
             # Have we converged in PA? We cannot apply negative corrections; if the
-            # offset is negative we just assume we have converged.
-            if self._should_guide_in_rot() and offset_pa > 0.0:
-                pa_is_finite = not numpy.isnan(offset_pa)
-                pa_reached = pa_is_finite and abs(offset_pa) < self.pa_tolerance
+            # offset is negative we just assume we have converged. If the PA could not
+            # be measured (NaN) the comparison is false and we have not converged.
+            if self._should_guide_in_rot():
+                pa_reached = bool(offset_pa < self.pa_tolerance)
             else:
                 pa_reached = True
 

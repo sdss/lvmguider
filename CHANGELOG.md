@@ -4,7 +4,7 @@
 
 ### ✨ Improved
 
-* [#36](https://github.com/sdss/lvmguider/pull/36) Improves handling of rotator corrections. This PR also introduces the `acquire_in_rot` option which allows defining whether to acquire or guide in rotation separately. By default, both `acquire_in_rot` and `guide_in_rot` are set to `false`.
+* [#36](https://github.com/sdss/lvmguider/pull/36) Improves handling of rotator corrections. This PR also introduces the `acquire_in_rot` option which allows defining whether to acquire or guide in rotation separately. Note that `guide_in_rot` now applies only while guiding; previously it applied only during acquisition. By default, both `acquire_in_rot` and `guide_in_rot` are set to `false`. When acquiring in rotation, guiding does not start if the PA could not be measured.
 
 ### ⚙️ Engineering
 
