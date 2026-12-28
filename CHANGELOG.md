@@ -2,6 +2,10 @@
 
 ## Next release
 
+### 🔧 Fixed
+
+* [#46](https://github.com/sdss/lvmguider/pull/46): Do not delete the rows of other nights with the same frame number when loading data to `agcam_frame`, and do not duplicate the rows of the second camera when a frame is updated. The existing rows are kept if the new ones cannot be loaded.
+
 ### ⚙️ Engineering
 
 * [#44](https://github.com/sdss/lvmguider/pull/44): Prepare the repository for development with AI agents:
