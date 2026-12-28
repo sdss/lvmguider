@@ -360,7 +360,6 @@ async def test_guide_when_not_idle_keeps_guider(actor):
         await run(actor, "stop")
 
 
-@bug("the guider remains set if the cameras fail before starting the loop")
 async def test_guide_fails_to_start(actor, lvm: SimulatedLVM):
     lvm.failures["agcam status"] = 1
 

@@ -90,6 +90,11 @@ async def guide(
     if actor.status & GuiderStatus.NON_IDLE:
         return command.fail("Guider is not idle. Stop the guide loop.")
 
+    await wait_until_cameras_are_idle(command)
+
+    # Force the cameras to check the last image.
+    command.actor.cameras.reset_seqno()
+
     guider = Guider(
         command,
         (ra, dec, pa),
@@ -97,11 +102,6 @@ async def guide(
         apply_corrections=apply_corrections,
     )
     command.actor.guider = guider
-
-    await wait_until_cameras_are_idle(command)
-
-    # Force the cameras to check the last image.
-    command.actor.cameras.reset_seqno()
 
     # Set the acquisition flags.
     guider.revert_to_acquisition()

@@ -28,6 +28,7 @@
 * Use double precision for the Gaia coordinates with which the WCS is fitted. The type of the `ra_epoch` and `dec_epoch` columns in the tables of sources is now `Float64`.
 * The columns with the fits to the marginal distributions of the sources (`x1`, `xstd`, `xrms`, `xfitvalid`, and the same for `y`) had the values for the other axis, and the centres were wrong. The FWHM is not affected.
 * A `guide` command that is rejected does not replace the guider that is running. Previously, commands such as `corrections` or `reset-pixel` stopped having an effect on the guide loop.
+* The guider does not remain set if the cameras fail before the guide loop starts, so commands such as `corrections` fail, as they do when the guider is not running. They also fail while the `guide` command is waiting for the cameras to be idle.
 
 ### ⚙️ Engineering
 
