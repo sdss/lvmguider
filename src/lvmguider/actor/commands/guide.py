@@ -87,6 +87,9 @@ async def guide(
     actor = command.actor
     MAX_EXPTIME: float = 18
 
+    if actor.status & GuiderStatus.NON_IDLE:
+        return command.fail("Guider is not idle. Stop the guide loop.")
+
     guider = Guider(
         command,
         (ra, dec, pa),
@@ -94,9 +97,6 @@ async def guide(
         apply_corrections=apply_corrections,
     )
     command.actor.guider = guider
-
-    if actor.status & GuiderStatus.NON_IDLE:
-        return command.fail("Guider is not idle. Stop the guide loop.")
 
     await wait_until_cameras_are_idle(command)
 

@@ -349,7 +349,6 @@ async def test_guide_when_not_idle(actor):
     await run(actor, "stop")
 
 
-@bug("a rejected guide command replaces the guider that is running")
 async def test_guide_when_not_idle_keeps_guider(actor):
     await start_loop(actor)
     guider = actor.guider

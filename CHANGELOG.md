@@ -27,6 +27,7 @@
 * Use the same pixel convention for all the astrometric solutions of the cameras. The WCS from astrometry.net was shifted by 1.5 pixels in each axis, and the positions of the Gaia sources by half a pixel, so some sources were not matched. The pointing measured with the full frame is not affected.
 * Use double precision for the Gaia coordinates with which the WCS is fitted. The type of the `ra_epoch` and `dec_epoch` columns in the tables of sources is now `Float64`.
 * The columns with the fits to the marginal distributions of the sources (`x1`, `xstd`, `xrms`, `xfitvalid`, and the same for `y`) had the values for the other axis, and the centres were wrong. The FWHM is not affected.
+* A `guide` command that is rejected does not replace the guider that is running. Previously, commands such as `corrections` or `reset-pixel` stopped having an effect on the guide loop.
 
 ### ⚙️ Engineering
 
