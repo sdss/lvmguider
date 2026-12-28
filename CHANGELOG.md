@@ -2,6 +2,10 @@
 
 ## Next release
 
+### 🔧 Fixed
+
+* [#47](https://github.com/sdss/lvmguider/pull/47): Save the time needed to solve each camera in the `lvm.agcam` files (keyword `SOLVET`), so that the `solve_time` column of the co-added data is not empty. Loading that data to `lvmopsdb.guider_frame` requires adding the column to the table.
+
 ### ⚙️ Engineering
 
 * [#44](https://github.com/sdss/lvmguider/pull/44): Prepare the repository for development with AI agents:

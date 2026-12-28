@@ -186,6 +186,7 @@ def test_database(coadded):
     frames = database.table("lvmopsdb.guider_frame")
     assert frames.telescope.tolist() == ["sci"] * 6 + ["spec"] * 6
     assert set(frames.exposure_no) == {12345}
+    assert (frames.solve_time >= 0).all()  # Not null.
 
 
 def test_plots(coadded):
