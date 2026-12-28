@@ -194,7 +194,7 @@ async def test_dark(cameras: Cameras, command: Any, lvm: SimulatedLVM):
         numpy.testing.assert_allclose(data, raw / 5 - 400 / 5, atol=1e-3)
 
 
-async def test_dark_not_used_to_extract_sources(
+async def test_dark_used_to_extract_sources(
     cameras: Cameras, command: Any, lvm: SimulatedLVM
 ):
     lvm.hot_spots = [(400, 300)]
@@ -205,10 +205,16 @@ async def test_dark_not_used_to_extract_sources(
         x, y = sources.select("x", "y").to_numpy().T
         return bool((numpy.hypot(x - 400, y - 300) < 2).any())
 
-    # Behaviour decision: the name of the dark is written to the file after extracting
-    # the sources, so at that point the dark is not subtracted.
-    assert is_detected(polars.read_parquet(filename.with_suffix(".parquet")))
-    assert not is_detected(extract_sources(filename))
+    sources = polars.read_parquet(filename.with_suffix(".parquet"))
+    assert len(sources) > 10
+    assert not is_detected(sources)
+
+    # The dark in the header is the same.
+    assert extract_sources(filename)["flux"].equals(sources["flux"])
+
+    # Without a dark the spot is detected as a source.
+    fits.delval(filename, "DARKFILE", extname="PROC")
+    assert is_detected(extract_sources(filename))
 
 
 async def test_dark_after_restart(cameras: Cameras, command: Any):
@@ -251,7 +257,7 @@ async def test_focus_position_not_available(
 async def test_source_extraction_fails(
     cameras: Cameras, command: Any, monkeypatch: pytest.MonkeyPatch
 ):
-    def fail(file: pathlib.Path):
+    def fail(file: pathlib.Path, dark_file: Any = None):
         raise ValueError("bad image")
 
     monkeypatch.setattr("lvmguider.cameras.extract_sources_func", fail)

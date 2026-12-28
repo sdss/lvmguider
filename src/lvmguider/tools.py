@@ -568,8 +568,27 @@ def estimate_zeropoint(
 def get_dark_subtracted_data(
     file: pathlib.Path | str,
     hdul: fits.HDUList | None = None,
+    dark_file: pathlib.Path | str | None = None,
 ) -> tuple[ARRAY_2D_F32, bool]:
-    """Returns a background or dark subtracted image."""
+    """Returns a background or dark subtracted image.
+
+    Parameters
+    ----------
+    file
+        The path to the file with the image.
+    hdul
+        The open file. It will be closed.
+    dark_file
+        The path to the dark frame. If not provided, uses the ``DARKFILE`` in the
+        ``PROC`` extension of the file.
+
+    Returns
+    -------
+    data
+        A tuple with the image, in counts per second, and whether the dark was
+        subtracted. If there is no dark, a fit to the background is subtracted.
+
+    """
 
     path = pathlib.Path(file)
 
@@ -584,18 +603,17 @@ def get_dark_subtracted_data(
     # Data in counts per second.
     data: ARRAY_2D_F32 = raw.data.copy().astype("f4") / exptime
 
-    dark_file = ""
-    dark_path = None
+    dark_path = pathlib.Path(dark_file) if dark_file else None
 
-    if "PROC" in hdul:
-        # Get data and subtract dark or fit background.
+    if dark_path is None and "PROC" in hdul:
         dirname = hdul["PROC"].header.get("DIRNAME", path.parent)
-        dark_file = hdul["PROC"].header.get("DARKFILE", "")
+        header_dark_file = hdul["PROC"].header.get("DARKFILE", "")
 
-        if dark_file and dark_file != "":
-            dark_path = pathlib.Path(dirname) / dark_file
+        if header_dark_file:
+            dark_path = pathlib.Path(dirname) / header_dark_file
 
-    if dark_file != "" and dark_path is not None and dark_path.exists():
+    # Subtract the dark or fit the background.
+    if dark_path is not None and dark_path.exists():
         dark_raw = get_raw_extension(str(dark_path))
 
         dark: ARRAY_2D_F32 = dark_raw.data.astype("f4")

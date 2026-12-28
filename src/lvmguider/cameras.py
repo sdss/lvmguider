@@ -142,6 +142,7 @@ class Cameras:
                 raise RuntimeError("Run out of retries. Exposing failed.")
 
         headers: dict[pathlib.Path, fits.Header] = {}
+        dark_files: dict[pathlib.Path, str | pathlib.Path] = {}
 
         # Create a new extension with processed data.
         for fn in filenames:
@@ -151,6 +152,8 @@ class Cameras:
             if dark_file is None:
                 command.warning(f"No dark frame found for camera {camname}.")
                 dark_file = ""
+
+            dark_files[fn] = dark_file
 
             header = header_from_model("PROC")
             header["TELESCOP"] = self.telescope
@@ -168,8 +171,16 @@ class Cameras:
         sources: list[polars.DataFrame] = []
         if flavour == "object" and extract_sources:
             try:
+                # The DARKFILE keyword has not been written to the file yet.
                 sources = await asyncio.gather(
-                    *[run_in_executor(extract_sources_func, fn) for fn in filenames]
+                    *[
+                        run_in_executor(
+                            extract_sources_func,
+                            fn,
+                            dark_file=dark_files[fn] or None,
+                        )
+                        for fn in filenames
+                    ]
                 )
             except Exception as err:
                 command.warning(f"Failed extracting sources: {err}")

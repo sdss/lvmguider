@@ -468,16 +468,19 @@ def _plot_one_page(
     plt.close(figure)
 
 
-def extract_sources(filename: str | pathlib.Path, subtract_dark: bool = True):
+def extract_sources(
+    filename: str | pathlib.Path,
+    dark_file: str | pathlib.Path | None = None,
+):
     """High level function that performs dark subtraction and extraction.
 
     Parameters
     ----------
     filename
         The file from which to extract sources.
-    subtract_dark
-        If a ``PROC`` extension is present and it defines a ``DARKFILE``,
-        the data is dark-subtracted before extracting sources.
+    dark_file
+        The path to the dark frame to subtract before extracting the sources. If
+        not provided, uses the ``DARKFILE`` in the ``PROC`` extension, if present.
 
     Returns
     -------
@@ -490,7 +493,7 @@ def extract_sources(filename: str | pathlib.Path, subtract_dark: bool = True):
 
     hdul = fits.open(filename)
     raw = get_raw_extension(hdul)
-    data, _ = get_dark_subtracted_data(filename, hdul)
+    data, _ = get_dark_subtracted_data(filename, hdul, dark_file=dark_file)
 
     sources = extract_marginal(
         data,
