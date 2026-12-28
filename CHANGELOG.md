@@ -5,6 +5,7 @@
 ### ✨ Improved
 
 * [#49](https://github.com/sdss/lvmguider/pull/49): Read the data model only once, which reduces the time needed to update the files and the database after each exposure.
+* In the guide loop, update the files and the database during the next exposure instead of before it. The guider waits for the updates before it stops. The next exposure starts right after the telescope correction finishes.
 
 ### 🔧 Fixed
 

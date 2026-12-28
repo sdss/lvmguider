@@ -23,15 +23,11 @@ from simple_pid import PID
 
 from sdsstools.time import get_sjd
 
-from lvmguider import __version__, config
-from lvmguider.dataclasses import (
-    CameraSolution,
-    GuiderSolution,
-    framedata_to_dataframe,
-)
+from lvmguider import __version__
+from lvmguider.cameras import update_agcam_database
+from lvmguider.dataclasses import CameraSolution, GuiderSolution
 from lvmguider.maskbits import GuiderStatus
 from lvmguider.tools import (
-    dataframe_to_database,
     elapsed_time,
     estimate_zeropoint,
     get_dark_subtracted_data,
@@ -177,6 +173,7 @@ class Guider:
         exposure_time: float = 5.0,
         force_astrometry_net: bool = False,
         guide_tolerance: float | None = None,
+        background_updates: bool = False,
     ) -> GuiderSolution:
         """Performs one guide iteration.
 
@@ -210,6 +207,10 @@ class Guider:
             The separation between field RA/Dec and measured pointing at which
             to consider than acquisition has been completed and guiding begins.
             If `None`, defaults to the configuration file value.
+        background_updates
+            When `True`, returns without waiting until the files and the database are
+            updated, so that it can be done during the next exposure. The caller must
+            wait for ``Cameras.updates`` after the last iteration.
 
         Returns
         -------
@@ -222,6 +223,7 @@ class Guider:
             self.command,
             extract_sources=True,
             exposure_time=exposure_time,
+            background_updates=background_updates,
         )
         if sources is None:
             raise RuntimeError("No sources found.")
@@ -303,7 +305,7 @@ class Guider:
         self.solutions[frameno] = guider_solution
 
         if not guider_solution.solved:
-            await self.update_fits(guider_solution)
+            await self._update_files(guider_solution, background_updates)
             self.command.actor.status &= ~GuiderStatus.PROCESSING
             self.revert_to_acquisition()
             return guider_solution
@@ -384,7 +386,7 @@ class Guider:
                 self.command.warning("Measured offset exceeds guide tolerance.")
                 self.revert_to_acquisition()
 
-            await self.update_fits(guider_solution)
+            await self._update_files(guider_solution, background_updates)
 
             self.n_iteration += 1
 
@@ -690,11 +692,19 @@ class Guider:
 
         return applied_radec, applied_motax, applied_rot
 
+    async def _update_files(self, guider_solution: GuiderSolution, background: bool):
+        """Updates the files and the database, now or during the next exposure."""
+
+        update = self.update_fits(guider_solution)
+        if background:
+            self.cameras.updates.add(self.command, update)
+        else:
+            await update
+
     async def update_fits(self, guider_solution: GuiderSolution):
         """Updates the ``lvm.agcam`` files and creates the ``lvm.guider`` file."""
 
         coros = []
-        update_agcam_database: bool = False
 
         # Update lvm.agcam PROC extension.
         for solution in guider_solution.solutions:
@@ -724,11 +734,12 @@ class Guider:
             }
 
             coros.append(run_in_executor(update_fits, file, "PROC", header=proc_update))
-            update_agcam_database = True
 
             # Update the sources file for each camera.
             sources_cam_path = file.with_suffix(".parquet")
-            solution.sources.write_parquet(sources_cam_path)
+            coros.append(
+                run_in_executor(solution.sources.write_parquet, sources_cam_path)
+            )
 
         guider_path = get_guider_path(guider_solution.solutions[0].path)
         sources_path = guider_path.with_suffix(".parquet")
@@ -796,18 +807,8 @@ class Guider:
         with elapsed_time(self.command, "update PROC HDU and create lvm.guider file"):
             await asyncio.gather(*coros)
 
-        # If we have solved the cameras, update the database.
-        if update_agcam_database:
-            with elapsed_time(self.command, "updating lvm.agcam DB records"):
-                frames = [
-                    CameraSolution.open(solution.path.absolute()).to_framedata()
-                    for solution in guider_solution.solutions
-                ]
-
-                await run_in_executor(
-                    dataframe_to_database,
-                    framedata_to_dataframe(frames),
-                    config["database"]["agcam_frame_table"],
-                    delete_columns=["mjd", "frameno", "telescope", "camera"],
-                    raise_on_error=False,
-                )
+        with elapsed_time(self.command, "updating lvm.agcam DB records"):
+            await run_in_executor(
+                update_agcam_database,
+                [solution.path.absolute() for solution in guider_solution.solutions],
+            )

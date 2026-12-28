@@ -36,10 +36,73 @@ from lvmguider.tools import (
 
 
 if TYPE_CHECKING:
+    from collections.abc import Coroutine, Iterable
+
     from lvmguider.actor import GuiderCommand
 
 
-__all__ = ["Cameras"]
+__all__ = ["BackgroundUpdates", "Cameras", "update_agcam_database"]
+
+
+def update_agcam_database(files: Iterable[pathlib.Path]):
+    """Loads the data of ``lvm.agcam`` files to the database, replacing their rows.
+
+    If the database is not available the error is logged, but not raised.
+
+    """
+
+    frames = [CameraSolution.open(file).to_framedata() for file in files]
+
+    dataframe_to_database(
+        framedata_to_dataframe(frames),
+        config["database"]["agcam_frame_table"],
+        delete_columns=["mjd", "frameno", "telescope", "camera"],
+        raise_on_error=False,
+    )
+
+
+class BackgroundUpdates:
+    """Updates of files and the database that run while the guider does something else.
+
+    The updates run one at a time and in the order in which they were added, since
+    several of them may modify the same file.
+
+    """
+
+    def __init__(self):
+        self._last: asyncio.Task | None = None
+
+    def add(self, command: GuiderCommand, update: Coroutine[Any, Any, None]):
+        """Schedules an update. If it fails, the error is reported to the command."""
+
+        self._last = asyncio.create_task(self._run(command, update, self._last))
+
+    async def wait(self):
+        """Waits until all the updates have finished.
+
+        Cancelling the wait does not cancel the updates.
+
+        """
+
+        while self._last is not None and not self._last.done():
+            await asyncio.wait([self._last])
+
+    async def _run(
+        self,
+        command: GuiderCommand,
+        update: Coroutine[Any, Any, None],
+        previous: asyncio.Task | None,
+    ):
+        """Runs an update after the previous one."""
+
+        if previous is not None:
+            await asyncio.wait([previous])
+
+        try:
+            await update
+        except Exception as err:
+            command.actor.status |= GuiderStatus.FAILED
+            command.warning(f"Failed updating files: {err}")
 
 
 class Cameras:
@@ -59,6 +122,8 @@ class Cameras:
 
         self.dark_file: dict[str, str] = {}
 
+        self.updates = BackgroundUpdates()
+
     async def expose(
         self,
         command: GuiderCommand,
@@ -67,8 +132,15 @@ class Cameras:
         extract_sources: bool = False,
         nretries: int = 3,
         header_keywords: dict[str, Any] | None = None,
+        background_updates: bool = False,
     ) -> tuple[list[pathlib.Path], int, list[polars.DataFrame] | None]:
-        """Exposes the cameras and returns the filenames."""
+        """Exposes the cameras and returns the filenames.
+
+        With ``background_updates``, waits after the exposure for the pending updates
+        and returns before the new data are in the database. In that case the caller
+        must wait for ``Cameras.updates`` before finishing.
+
+        """
 
         if header_keywords is None:
             header_keywords = {}
@@ -91,6 +163,11 @@ class Cameras:
             f"expose -n {next_seqno} --{flavour} {exposure_time}",
         )
 
+        # The updates of the previous frame should have finished during the exposure.
+        # Do not let them accumulate if they take longer.
+        if background_updates:
+            await self.updates.wait()
+
         if cmd.status.did_fail:
             command.actor._status &= ~GuiderStatus.EXPOSING
             command.actor._status |= GuiderStatus.FAILED
@@ -109,6 +186,7 @@ class Cameras:
                     extract_sources=extract_sources,
                     nretries=nretries - 1,
                     header_keywords=header_keywords,
+                    background_updates=background_updates,
                 )
 
             else:
@@ -139,6 +217,7 @@ class Cameras:
                     extract_sources=extract_sources,
                     nretries=nretries - 1,
                     header_keywords=header_keywords,
+                    background_updates=background_updates,
                 )
             else:
                 raise RuntimeError("Run out of retries. Exposing failed.")
@@ -220,7 +299,8 @@ class Cameras:
         if not command.actor.status & GuiderStatus.NON_IDLE:
             command.actor.status |= GuiderStatus.IDLE
 
-        # Update FITS file PROC extension.
+        # Update FITS file PROC extension. This is never done in the background because
+        # the name of the dark is needed to solve the frame.
         with elapsed_time(command, "updating lvm.agcam file"):
             await asyncio.gather(
                 *[
@@ -230,18 +310,19 @@ class Cameras:
             )
 
         # Store data to DB.
-        with elapsed_time(command, "storing lvm.agcam to DB"):
-            frames = [CameraSolution.open(fn).to_framedata() for fn in filenames]
-
-            await run_in_executor(
-                dataframe_to_database,
-                framedata_to_dataframe(frames),
-                config["database"]["agcam_frame_table"],
-                delete_columns=["mjd", "frameno", "telescope", "camera"],
-                raise_on_error=False,
-            )
+        update = self._store_frames(command, list(filenames))
+        if background_updates:
+            self.updates.add(command, update)
+        else:
+            await update
 
         return (list(filenames), next_seqno, list(sources) if extract_sources else None)
+
+    async def _store_frames(self, command: GuiderCommand, files: list[pathlib.Path]):
+        """Loads the data of new frames to the database."""
+
+        with elapsed_time(command, "storing lvm.agcam to DB"):
+            await run_in_executor(update_agcam_database, files)
 
     def reset_seqno(self):
         """Resets the seqno.

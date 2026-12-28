@@ -54,6 +54,7 @@ Keep changes small, correct, and consistent with the existing architecture. Pref
 - Each telescope runs its own actor with its own process and configuration. They only share the clock, which is used to stagger the exposures. Keep the code working for the four telescopes: `spec` has a single camera and no k-mirror corrections in the co-adds.
 - Do not hardcode values that belong in the configuration, such as thresholds, tolerances, and paths.
 - Do not block the event loop. Run blocking or CPU-heavy work with `run_in_executor()`. Functions that run in an executor cannot use the actor or the command.
+- In the guide loop the files and the database are updated during the next exposure, in order, with `Cameras.updates`. Any code that ends the loop, or that needs those files, must wait for it first with `await cameras.updates.wait()`.
 - Setting `actor.status` outputs the status; `actor._status` changes it silently. Use the latter for the intermediate steps when changing several bits.
 - The pixels of the detections (`sep`) start at zero, but those of astrometry.net and the WCS follow the FITS standard and start at one. Use an origin of 0 to convert between a WCS and detections, and do not add other offsets. In files written by 0.9.0 and earlier, the WCS from astrometry.net (`WCSMODE='astrometrynet'`) is shifted by 1.5 pixels in each axis.
 - Do not run code that connects to the actors or the database, or the scripts in `scripts/`, unless explicitly asked. At the observatory it controls real hardware.

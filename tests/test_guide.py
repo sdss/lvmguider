@@ -19,6 +19,8 @@ import polars
 import pytest
 from astropy.io import fits
 
+from lvmguider.cameras import Cameras
+from lvmguider.guider import CriticalGuiderError, Guider
 from lvmguider.maskbits import GuiderStatus
 
 
@@ -27,6 +29,9 @@ if TYPE_CHECKING:
 
 
 GUIDE = "guide 85 -50"
+
+#: Duration of the simulated slow updates, in seconds.
+SLOW_UPDATE = 1.5
 
 
 async def run(actor: Any, command_string: str):
@@ -572,3 +577,163 @@ async def test_field_pa(actor, sky: Sky):
     pointing = values(command, "measured_pointing")[0]
     assert pointing["pa"] == pytest.approx(190, abs=0.02)
     assert pointing["pa_offset"] == pytest.approx(0, abs=0.02)
+
+
+@pytest.fixture()
+def slow_updates(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Makes the updates of the database wait. Returns a list with what happened."""
+
+    events: list[str] = []
+    store = Cameras._store_frames
+    update_fits = Guider.update_fits
+
+    async def slow_store(self, command, files):
+        await asyncio.sleep(SLOW_UPDATE)
+        await store(self, command, files)
+        events.append("stored")
+
+    async def slow_update_fits(self, guider_solution):
+        events.append(f"start {guider_solution.frameno}")
+        await asyncio.sleep(SLOW_UPDATE)
+        await update_fits(self, guider_solution)
+        events.append(f"end {guider_solution.frameno}")
+
+    monkeypatch.setattr(Cameras, "_store_frames", slow_store)
+    monkeypatch.setattr(Guider, "update_fits", slow_update_fits)
+
+    return events
+
+
+async def test_updates_during_next_exposure(
+    actor, lvm: SimulatedLVM, slow_updates: list[str]
+):
+    command = await start_loop(actor, n_corrections=3)
+
+    # The updates do not delay the exposures: five seconds plus the stagger.
+    assert numpy.diff(lvm.exposure_ends[:3]) == pytest.approx([6, 6], abs=0.01)
+
+    # The updates of a frame are done in order, and before processing the next one.
+    events = " ".join(slow_updates)
+    assert events.startswith("stored start 1 end 1 stored start 2 end 2")
+
+    await run(actor, "stop")
+    await command
+
+
+async def test_updates_do_not_accumulate(
+    actor, lvm: SimulatedLVM, monkeypatch: pytest.MonkeyPatch
+):
+    guide_one, update_fits = Guider.guide_one, Guider.update_fits
+    finished: list[int] = []
+    n_finished: list[int] = []
+
+    async def slow_update_fits(self, guider_solution):
+        await asyncio.sleep(60)
+        await update_fits(self, guider_solution)
+        finished.append(guider_solution.frameno)
+
+    async def count_finished(self, *args, **kwargs):
+        n_finished.append(len(finished))
+        return await guide_one(self, *args, **kwargs)
+
+    monkeypatch.setattr(Guider, "update_fits", slow_update_fits)
+    monkeypatch.setattr(Guider, "guide_one", count_finished)
+
+    await start_loop(actor, n_corrections=3)
+    await run(actor, "stop")
+
+    # When an iteration starts only the updates of the previous one are pending.
+    assert n_finished[:3] == [0, 0, 1]
+    assert lvm.exposure_ends[2] - lvm.exposure_ends[1] >= 55
+
+
+@pytest.mark.parametrize("options", ["", "--soft"])
+async def test_stop_waits_for_updates(
+    actor,
+    lvm: SimulatedLVM,
+    database: SimulatedDatabase,
+    slow_updates: list[str],
+    options: str,
+):
+    command = await start_loop(actor)
+
+    stop = await run(actor, f"stop {options}")
+    if not options:
+        # The updates have finished when the stop command does.
+        assert slow_updates[-1] == "end 1"
+        assert actor.status == GuiderStatus.IDLE
+    await command
+
+    assert stop.status.did_succeed
+    assert command.status.did_succeed
+    assert actor.status == GuiderStatus.IDLE
+
+    n_frames = len(values(command, "correction_applied"))
+    assert slow_updates[-1] == f"end {n_frames}"
+    assert (lvm.path / f"lvm.sci.guider_{n_frames:08d}.parquet").exists()
+
+    frames = database.table("lvmopsdb.agcam_frame")
+    assert sorted(frames["frameno"]) == sorted([*range(1, n_frames + 1)] * 2)
+    assert all(frames["solved"])
+
+
+async def test_stop_again_waits_for_updates(actor, slow_updates: list[str]):
+    command = await start_loop(actor)
+
+    first = await actor.invoke_mock_command("stop")
+    await wait_for(lambda: actor.guide_task is None or actor.guide_task.done())
+    assert "end 1" not in slow_updates
+
+    # The guider is not idle, and cannot be started, until the files are updated.
+    assert actor.status & GuiderStatus.NON_IDLE
+    assert (await run(actor, GUIDE)).status.did_fail
+
+    await run(actor, "stop")
+    assert slow_updates[-1] == "end 1"
+
+    await first
+    await command
+
+
+async def test_background_update_fails(
+    actor, lvm: SimulatedLVM, monkeypatch: pytest.MonkeyPatch
+):
+    update_fits = Guider.update_fits
+
+    async def fail_first(self, guider_solution):
+        if guider_solution.frameno == 1:
+            raise OSError("disk is full")
+        await update_fits(self, guider_solution)
+
+    monkeypatch.setattr(Guider, "update_fits", fail_first)
+
+    command = await start_loop(actor)
+    await wait_for(lambda: "Failed updating files: disk is full" in texts(command))
+    assert actor.status & GuiderStatus.FAILED
+
+    # The loop continues and the next frames are saved.
+    await wait_for(lambda: len(values(command, "correction_applied")) >= 2)
+    await run(actor, "stop")
+    await command
+
+    assert not (lvm.path / "lvm.sci.guider_00000001.fits").exists()
+    assert (lvm.path / "lvm.sci.guider_00000002.fits").exists()
+
+
+async def test_critical_error_waits_for_updates(
+    actor, slow_updates: list[str], monkeypatch: pytest.MonkeyPatch
+):
+    guide_one = Guider.guide_one
+
+    async def fail_second(self, *args, **kwargs):
+        if self.n_iteration > 1:
+            raise CriticalGuiderError("broken")
+        return await guide_one(self, *args, **kwargs)
+
+    monkeypatch.setattr(Guider, "guide_one", fail_second)
+
+    command = await run(actor, GUIDE)
+
+    assert command.status.did_fail
+    assert slow_updates[-1] == "end 1"
+    assert actor.status == GuiderStatus.IDLE | GuiderStatus.FAILED

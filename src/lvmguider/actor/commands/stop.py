@@ -32,6 +32,9 @@ async def stop(command: GuiderCommand, soft: bool = False):
     """Stops the guide loop."""
 
     if command.actor.guide_task is None or command.actor.guide_task.done():
+        # If the loop is already stopping, let it finish updating the files.
+        await command.actor.cameras.updates.wait()
+
         command.actor.status = GuiderStatus.IDLE
         return command.finish("Guider is not active.")
 
@@ -45,6 +48,8 @@ async def stop(command: GuiderCommand, soft: bool = False):
     command.actor.guide_task.cancel()
     with suppress(asyncio.CancelledError):
         await command.actor.guide_task
+
+    await command.actor.cameras.updates.wait()
 
     command.actor.guider = None
     command.actor.guide_task = None

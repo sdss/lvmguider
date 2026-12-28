@@ -115,10 +115,12 @@ async def guide(
                 guider.guide_one(
                     exposure_time,
                     guide_tolerance=guide_tolerance,
+                    background_updates=not one,
                 )
             )
             solution = await guide_task
         except CriticalGuiderError as err:
+            await actor.cameras.updates.wait()
             command.actor.status = GuiderStatus.IDLE | GuiderStatus.FAILED
             return command.fail(f"Stopping the guide loop due to critical error: {err}")
         except asyncio.CancelledError:
@@ -155,6 +157,9 @@ async def guide(
                 break
 
             actor.status &= ~GuiderStatus.WAITING
+
+    # The files of the last iteration may still be being updated.
+    await actor.cameras.updates.wait()
 
     actor.status = GuiderStatus.IDLE
     command.actor.guider = None
