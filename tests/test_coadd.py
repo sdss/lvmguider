@@ -103,7 +103,6 @@ def test_global_header(coadded):
     assert warnings == [False] * 4
 
 
-@bug("the PA of the full frame WCS is compared with the field without the 180 degrees")
 def test_global_header_pa_warning(coadded):
     assert header(coadded, COADD, "GLOBAL")["WARNPA"] is False
 
@@ -209,7 +208,6 @@ def test_coadd_camera_sigmaclip(agcam: pathlib.Path, exposure_database):
     assert len(polars.read_parquet(path.with_name(f"{path.stem}_frames.parquet"))) == 6
 
 
-@bug("NSTACKED is the range of frame numbers, not how many were combined")
 def test_number_of_stacked_frames(agcam: pathlib.Path, exposure_database):
     # A frame that could not be solved in the middle of the sequence.
     file = agcam / "lvm.sci.agcam.east_00000004.fits"
@@ -232,7 +230,6 @@ def test_pa_drift(camera: CoAdd_CameraSolution, monkeypatch: pytest.MonkeyPatch)
     assert head["WARNPADR"]
 
 
-@bug("the drift is wrong if the PA crosses 360 degrees")
 def test_pa_drift_wrap(camera: CoAdd_CameraSolution, monkeypatch: pytest.MonkeyPatch):
     frames = camera.frame_data()
     frames = frames.with_columns(pa=(359.96 + 0.01 * polars.col("frameno")) % 360)
@@ -266,16 +263,24 @@ def test_nothing_to_stack(
     assert any(message.startswith("critical: Failed generating") for message in logs)
 
 
-@bug("if one camera does not have data, the co-add of the other one is lost")
 def test_one_camera_not_stacked(
     exposure: pathlib.Path, agcam: pathlib.Path, exposure_database
 ):
     unstack(agcam, "lvm.sci.agcam.west_*.fits")
 
     paths = coadd.coadd_from_spec_frame(
-        exposure, telescopes=["sci"], multiprocess_mode=None, generate_qa=False
+        exposure, telescopes=["sci"], multiprocess_mode=None
     )
     assert len(paths) == 1
+
+    with fits.open(paths[0]) as hdul:
+        assert [hdu.name for hdu in hdul] == ["PRIMARY", "GLOBAL", "COADD_EAST"]
+        assert hdul["GLOBAL"].header["NCAMSOL"] == 1
+
+    # The frames of the other camera are in the table, but were not stacked.
+    frames = polars.read_parquet(paths[0].with_name(paths[0].stem + "_frames.parquet"))
+    stacked = frames.group_by("camera").agg(polars.col("stacked").any())
+    assert dict(stacked.iter_rows()) == {"east": True, "west": False}
 
 
 def test_few_frames(exposure: pathlib.Path, agcam: pathlib.Path, logs: list[str]):
@@ -719,6 +724,16 @@ def test_event_handler_missing_table(tmp_path: pathlib.Path, processed: list):
     assert (tmp_path / f"lvm.guider.mjd_{SJD}_frames.parquet").exists()
 
 
+def test_save_camera_not_stacked(agcam: pathlib.Path, exposure_database):
+    unstack(agcam, "lvm.sci.agcam.west_*.fits")
+
+    files = sorted(agcam.glob("lvm.sci.agcam.*.fits"))
+    coadd.create_global_coadd(files, "sci", save_camera_coadded=True, generate_qa=False)
+
+    assert len(list(agcam.glob("coadds/lvm.sci.coadd.east_*.fits"))) == 1
+    assert len(list(agcam.glob("coadds/lvm.sci.coadd.west_*.fits"))) == 0
+
+
 @pytest.fixture()
 def solution(
     camera: CoAdd_CameraSolution, agcam: pathlib.Path, tmp_path: pathlib.Path
@@ -743,14 +758,12 @@ def test_plot_without_subplots(solution: GlobalSolution, tmp_path: pathlib.Path)
     assert not (tmp_path / "plots/subplots").exists()
 
 
-@bug("the figure with the offsets is not closed")
 def test_plot_closes_figures(solution: GlobalSolution, tmp_path: pathlib.Path):
     plotting.plot_qa(solution, tmp_path / "plots", save_subplots=False)
 
     assert plt.get_fignums() == []
 
 
-@bug("the PA error in the plot is about 360 degrees if the field PA is 180")
 def test_plot_guider_offsets_pa(
     solution: GlobalSolution, tmp_path: pathlib.Path, monkeypatch
 ):
@@ -758,7 +771,10 @@ def test_plot_guider_offsets_pa(
     data = data.with_columns(pa_field=180.0, pa=0.01)
     monkeypatch.setattr(solution, "guider_data", lambda: data)
 
-    plotting.plot_guider_offsets(tmp_path / "offsets.pdf", solution)
+    # Keep the figure to check it.
+    with monkeypatch.context() as context:
+        context.setattr(plotting.plt, "close", lambda *_: None)
+        plotting.plot_guider_offsets(tmp_path / "offsets.pdf", solution)
 
     # The line in the right axis of the top panel.
     lines = [
@@ -768,6 +784,23 @@ def test_plot_guider_offsets_pa(
         for line in ax.lines
     ]
     assert numpy.abs(lines[0]).max() < 1
+
+    plt.close("all")
+
+
+def test_plot_pa_wrap(solution: GlobalSolution):
+    data = solution.guider_data().with_columns(
+        pa=polars.Series([359.99, None, 0.01] * 2)
+    )
+
+    figure, ax = plt.subplots()
+    plotting._plot_pa_axes(ax, data)
+
+    # The other axis has the error.
+    error = numpy.asarray(figure.axes[1].lines[0].get_ydata(), float)
+    assert numpy.nanmax(numpy.abs(error)) < 0.1
+
+    plt.close(figure)
 
 
 def test_save_subplot(tmp_path: pathlib.Path):

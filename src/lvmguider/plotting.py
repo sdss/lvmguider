@@ -320,6 +320,11 @@ def _plot_pa_axes(
 
     frameno, pa = data["frameno"].to_numpy(), data["pa"].cast(polars.Float64).to_numpy()
 
+    # Prevent a jump if the PA crosses 360 degrees.
+    finite = numpy.isfinite(pa)
+    pa = pa.copy()
+    pa[finite] = numpy.unwrap(pa[finite], period=360)
+
     # Plot absolute position angle.
     (pa_plot,) = ax.plot(
         frameno,
@@ -597,6 +602,7 @@ def plot_guider_offsets(
 
     sep_ax_r = sep_ax.twinx()
     pa_off = gdata["pa_field"] - (gdata["pa"] - 180)
+    pa_off = (pa_off + 180) % 360 - 180
     (pa_off_plot,) = sep_ax_r.plot(frameno, pa_off, "g-")
     sep_ax_r.set_ylabel("Position angle error [deg]", labelpad=10)
     sep_ax_r.legend(
@@ -649,3 +655,5 @@ def plot_guider_offsets(
 
     fig.suptitle(f"Guider data for {solution.path.name}")
     fig.savefig(str(outpath))
+
+    plt.close(fig)

@@ -140,6 +140,9 @@ def get_pa_drift(data: polars.DataFrame, telescope: str) -> PADrift:
     frame_pa = data.select("frameno", "pa").drop_nulls()
     frameno, pa = (frame_pa[column].to_numpy() for column in frame_pa.columns)
 
+    # If the PA crosses 360 degrees the values continue after 360, or below zero.
+    pa = numpy.unwrap(pa, period=360)
+
     if telescope == "spec":
         if len(pa) == 0:
             return PADrift(warning=False)
@@ -452,6 +455,9 @@ def create_global_coadd(
     else:
         guider_solutions = map(get_guider_solutions_p, list(frame_nos))
 
+    if all(solution.coadd_image is None for solution in coadd_solutions):
+        raise ValueError("No stacked data found.")
+
     gs = GlobalSolution(
         coadd_solutions=coadd_solutions,
         guider_solutions=[gs for gs in guider_solutions if gs is not None],
@@ -506,6 +512,11 @@ def create_global_coadd(
         )
 
         for coadd in gs.coadd_solutions:
+            # Skip the cameras in which none of the frames could be stacked.
+            if coadd.coadd_image is None:
+                log.warning(f"No co-added image for {telescope}-{coadd.camera}.")
+                continue
+
             hdul.append(
                 fits.CompImageHDU(
                     data=coadd.coadd_image,
@@ -743,7 +754,7 @@ def coadd_camera(
     coadd_solution.sigmaclip = use_sigmaclip
     coadd_solution.sigmaclip_sigma = sigma if use_sigmaclip else None
 
-    if outpath is not None:
+    if outpath is not None and coadd_image is not None:
         # Create the path for the output file.
         frameno0 = min(frame_nos)
         frameno1 = max(frame_nos)
@@ -1016,7 +1027,7 @@ def create_coadd_header(solution: CoAdd_CameraSolution):
 
     header["STACK0"] = stack0
     header["STACKN"] = stackn
-    header["NSTACKED"] = stackn - stack0 + 1
+    header["NSTACKED"] = len(stacked)
     header["COESTIM"] = "median"
     header["SIGCLIP"] = solution.sigmaclip
     header["SIGMA"] = solution.sigmaclip_sigma
@@ -1101,7 +1112,7 @@ def create_global_header(solution: GlobalSolution):
         wcs_header = solution.wcs.to_header()
 
         pa_field = guider_data["pa_field"][0]
-        pa = solution.pa
+        pa = solution.pa - 180  # As when guiding.
         pa_warn_threshold = config["coadds"]["warnings"]["pa_error"]
 
         if pa_field is not None:

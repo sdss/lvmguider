@@ -44,6 +44,12 @@
   * Fit a spline to sweeps with only three points, and never add an additional point to the sweep.
   * `adjust-focus` reports the correct reference temperature.
   * Fix importing `lvmguider.focus` before the actor.
+* Co-adds:
+  * `WARNPA` compares the PA with that of the field including the 180 degrees between them. Previously it was always true if the full frame was solved.
+  * `NSTACKED` is the number of frames that were stacked, not the range of frame numbers.
+  * `PADRIFT`, and the QA plots of the PA, are correct if the PA crosses 360 or, for the error with respect to the field, 180 degrees.
+  * If none of the frames of one camera can be stacked, create the co-add with the other one. The file does not include the extension for the missing camera.
+  * Close all the figures of the QA plots.
 
 ### ⚙️ Engineering
 
