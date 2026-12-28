@@ -4,6 +4,7 @@
 
 ### ✨ Improved
 
+* [#36](https://github.com/sdss/lvmguider/pull/36) Improves handling of rotator corrections. This PR also introduces the `acquire_in_rot` option which allows defining whether to acquire or guide in rotation separately. Note that `guide_in_rot` now applies only while guiding; previously it applied only during acquisition. By default, both `acquire_in_rot` and `guide_in_rot` are set to `false`. When acquiring in rotation, guiding does not start if the PA could not be measured.
 * [#39](https://github.com/sdss/lvmguider/pull/39): Stagger the exposures of the telescopes so that their cameras do not read out at the same time, which makes them more likely to drop off the network. This can be configured or disabled in the `exposure_stagger` section of the configuration.
 
 ### ⚙️ Engineering
