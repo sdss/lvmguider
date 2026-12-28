@@ -147,13 +147,16 @@ def create_summary_table(
         telescope = file_match.group(1) if file_match else ""
         frameno = int(file_match.group(2)) if file_match else -1
 
-        hdus = fits.open(file_)
-        if "SOURCES" in hdus:
-            nsources = len(hdus["SOURCES"].data)
-        else:
-            nsources = -1
+        with fits.open(file_) as hdus:
+            header = get_raw_extension(hdus).header.copy()
 
-        header = hdus[0].header
+            sources_path = file_.with_suffix(".parquet")
+            if "SOURCES" in hdus:
+                nsources = len(hdus["SOURCES"].data)
+            elif sources_path.exists():
+                nsources = len(read_sources(sources_path))
+            else:
+                nsources = -1
 
         data.append(
             (
@@ -193,7 +196,7 @@ def get_guider_path(filename: str | pathlib.Path):
     filename = pathlib.Path(filename).absolute()
     frameno = get_frameno(filename)
 
-    match = re.search("(sci|spec|skye|skyw)", str(filename))
+    match = re.search("(sci|spec|skye|skyw)", filename.name)
     if match is None:
         raise ValueError(f"Invalid file path {filename!s}")
 
@@ -403,10 +406,10 @@ def update_fits(
         The extension to update or create.
     data
         A Numpy array with new data. If defined and the extension does not
-        exist, the new extension will be a compressed image HDU.
+        exist, the new extension will be a compressed image HDU. If `None`, the
+        current data of the extension does not change.
     header
         The header data to update the extension.
-
 
     """
 
@@ -420,6 +423,12 @@ def update_fits(
         try:
             hdu = hdul[ext]
         except (IndexError, KeyError):
+            if header is not None and not isinstance(header, fits.Header):
+                cards = header
+                header = fits.Header()
+                for key, value in cards.items():
+                    header[key] = value
+
             if data is not None:
                 hdu = fits.CompImageHDU(data=data, header=header, name=name)
             else:
@@ -429,7 +438,8 @@ def update_fits(
             hdul.close()
             return
 
-        hdu.data = data
+        if data is not None:
+            hdu.data = data
 
         if isinstance(header, fits.Header):
             hdu.header.update(header)
@@ -790,7 +800,7 @@ def get_guider_files_from_spec(
             agcam_path,
             time0,
             time1,
-            pattern=f"lvm.{telescope}.agcam*.fits",
+            pattern=f"lvm.{telescope}.agcam.{camera or ''}*.fits",
             use_cache=use_cache,
         )
 

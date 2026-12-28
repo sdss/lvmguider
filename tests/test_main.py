@@ -25,7 +25,6 @@ from lvmguider.coadd import MULTIPROCESS_NCORES
 from lvmguider.maskbits import GuiderStatus
 
 from .conftest import ACTOR_CONFIG
-from .markers import bug
 
 
 if TYPE_CHECKING:
@@ -76,12 +75,29 @@ def test_actor(started: list[Any], tmp_path: pathlib.Path):
     assert lvmguider.config["pa_tolerance"] == 0.012
 
 
-@bug("the default configuration file does not exist")
-def test_actor_default_configuration(started: list[Any]):
+def test_actor_environment_variable(started: list[Any], tmp_path: pathlib.Path):
+    """The Docker image does not use the option."""
+
+    config_file = tmp_path / "config.yml"
+    config_file.write_text(str(yaml.dump({**ACTOR_CONFIG, "telescope": "skye"})))
+
+    result = CliRunner().invoke(
+        cli,
+        ["actor", "start", "--debug"],
+        auto_envvar_prefix="LVMGUIDER",
+        env={"LVMGUIDER_CONFIG_FILE": str(config_file)},
+    )
+
+    assert result.exit_code == 0, result.output
+    assert started[0].telescope == "skye"
+
+
+def test_actor_without_configuration(started: list[Any]):
     result = CliRunner().invoke(cli, ["actor", "start", "--debug"])
 
-    assert result.exit_code == 0
-    assert len(started) == 1
+    assert result.exit_code != 0
+    assert "A configuration file is required" in result.output
+    assert len(started) == 0
 
 
 def test_coadds_watch(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path):

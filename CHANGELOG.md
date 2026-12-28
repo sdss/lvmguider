@@ -62,6 +62,11 @@
   * `get_crota2()` is correct for a WCS with `PC` and different values of `CDELT`.
   * `full_frame_to_ag()` is the inverse of `ag_to_full_frame()`.
   * Extract sources close to the border of the image if `exclude_border=False`.
+* Files and command line:
+  * Fail with a clear message if the actor is started without a configuration file, from `--config-file` or `LVMGUIDER_CONFIG_FILE`. The default file did not exist.
+  * `update_fits()` keeps the data of the extension if only the header is updated, and accepts a dictionary for new extensions.
+  * `create_summary_table()` works with the current format of the files.
+  * `get_guider_files_from_spec()` selects the camera also when matching by time, and `get_guider_path()` ignores the names of the directories.
 
 ### ⚙️ Engineering
 

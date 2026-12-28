@@ -21,8 +21,7 @@ from astropy.io import fits
 from astropy.time import Time
 
 from lvmguider import tools
-
-from .markers import bug
+from lvmguider.extraction import extract_sources
 
 
 if TYPE_CHECKING:
@@ -94,7 +93,6 @@ def test_get_guider_path_fails():
         tools.get_guider_path("/data/lvm.other.agcam.east_00000012.fits")
 
 
-@bug("the telescope is searched in the whole path instead of in the file name")
 def test_get_guider_path_directory():
     path = tools.get_guider_path("/science/lvm.spec.agcam.east_00000012.fits")
 
@@ -146,20 +144,21 @@ def test_update_fits(tmp_path: pathlib.Path):
         tools.update_fits(tmp_path / "b.fits", "PROC")
 
 
-@bug("a dictionary cannot be used as header if the extension does not exist")
 def test_update_fits_new_extension_dictionary(tmp_path: pathlib.Path):
     file = write_fits(tmp_path / "a.fits")
-    tools.update_fits(file, "PROC", header={"A": 1})
+    tools.update_fits(file, "PROC", header={"A": 1, "B": (2, "Comment")})
 
-    assert fits.getval(file, "A", "PROC") == 1
+    header = fits.getheader(file, "PROC")
+    assert (header["A"], header["B"], header.comments["B"]) == (1, 2, "Comment")
 
 
-@bug("updating only the header of an extension deletes its data")
 def test_update_fits_keeps_data(tmp_path: pathlib.Path):
     file = write_fits(tmp_path / "a.fits")
+    data = fits.getdata(file, "RAW")
     tools.update_fits(file, "RAW", header={"A": 1})
 
-    assert fits.getdata(file, "RAW") is not None
+    numpy.testing.assert_array_equal(fits.getdata(file, "RAW"), data)
+    assert fits.getval(file, "A", "RAW") == 1
 
 
 def test_create_summary_table(tmp_path: pathlib.Path):
@@ -183,11 +182,15 @@ def test_create_summary_table(tmp_path: pathlib.Path):
     assert set(table["nsources"]) == {-1}
 
 
-@bug("the keywords are read from the primary HDU instead of from RAW")
 def test_create_summary_table_raw(lvm: SimulatedLVM):
-    lvm.write_frame("east", 1)
+    lvm.write_frame("west", 1)
+    file = lvm.write_frame("east", 1)
+    sources = extract_sources(file)
+    sources.write_parquet(file.with_suffix(".parquet"))
 
-    assert len(tools.create_summary_table(lvm.path)) == 1
+    table = tools.create_summary_table(lvm.path)
+    assert list(table["camera"]) == ["east", "west"]
+    assert list(table["nsources"]) == [len(sources), -1]
 
 
 def test_get_db_connection(database: SimulatedDatabase):
@@ -422,12 +425,12 @@ def test_guider_files_from_spec(spec_file: pathlib.Path, lvm: SimulatedLVM):
         tools.get_guider_files_from_spec(spec_file, telescope="skye", **kwargs)
 
 
-@bug("the camera is ignored when matching the frames by time")
 def test_guider_files_from_spec_camera_time(spec_file: pathlib.Path, lvm: SimulatedLVM):
     files = tools.get_guider_files_from_spec(
         spec_file, camera="west", use_time_range=True, agcam_path=lvm.path.parent
     )
 
+    assert len(files) > 0
     assert all("west" in file.name for file in files)
 
 

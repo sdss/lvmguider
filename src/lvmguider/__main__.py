@@ -36,7 +36,7 @@ from lvmguider.coadd import MULTIPROCESS_NCORES, watch_for_files
     "--config-file",
     "-c",
     type=click.Path(exists=True, dir_okay=False),
-    help="Path to the configuration file to use.",
+    help="Path to the configuration file to use. Required to start the actor.",
 )
 @click.pass_context
 def lvmguider(
@@ -50,12 +50,7 @@ def lvmguider(
         click.echo(__version__)
         sys.exit(0)
 
-    default_config_file = os.path.join(
-        os.path.dirname(__file__),
-        "etc/lvm.sci.guider.yml",
-    )
-
-    ctx.obj = {"config_file": config_file or default_config_file}
+    ctx.obj = {"config_file": config_file}
 
 
 @lvmguider.group(cls=DaemonGroup, prog="lvmguider_actor", workdir=os.getcwd())
@@ -65,6 +60,13 @@ async def actor(ctx):
     """Runs the actor."""
 
     config_file = ctx.obj["config_file"]
+    if config_file is None:
+        raise click.UsageError(
+            "A configuration file is required to start the actor. "
+            "Use lvmguider --config-file <FILE> actor start, or set the environment "
+            "variable LVMGUIDER_CONFIG_FILE."
+        )
+
     print("Configuration file", config_file)
 
     lvmguider_actor = LVMGuiderActor.from_config(config_file)
