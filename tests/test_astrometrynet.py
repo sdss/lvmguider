@@ -23,7 +23,6 @@ from lvmguider.astrometrynet import (
     astrometrynet_quick,
 )
 
-from .markers import bug
 from .simulation import SolveField, tan_wcs
 
 
@@ -155,7 +154,6 @@ def test_quick_raises(
         quick(index_path, regions, raise_on_unsolved=True)
 
 
-@bug("the output of astrometry.net is not returned if the field is not solved")
 def test_quick_unsolved_output(
     index_path: pathlib.Path, regions: polars.DataFrame, solve_field: SolveField
 ):
@@ -175,10 +173,7 @@ def test_unsolved_solution(regions: polars.DataFrame):
         solution.pixel_to_world(1, 1)
 
 
-@pytest.mark.parametrize(
-    "angle",
-    [0, pytest.param(60, marks=bug("the pixel scale depends on the rotation"))],
-)
+@pytest.mark.parametrize("angle", [0, 60, 90])
 def test_pixel_scale(regions: polars.DataFrame, angle: float):
     wcs = tan_wcs(85, -50, angle, (800, 550))
     solution = AstrometrySolution(wcs, regions, "", "")

@@ -477,7 +477,12 @@ def astrometrynet_quick(
     else:
         stderr_s = ""
 
-    solution = AstrometrySolution(wcs=None, xyls=regions, stdout="", stderr="")
+    solution = AstrometrySolution(
+        wcs=None,
+        xyls=regions,
+        stdout=stdout_s,
+        stderr=stderr_s,
+    )
 
     if not wcs_output.exists():
         if raise_on_unsolved:
@@ -494,9 +499,6 @@ def astrometrynet_quick(
             wcs = WCS(ff.read(), relax=True)
 
     solution.wcs = wcs
-    with open(stdout) as stdout_file, open(stderr) as stderr_file:
-        solution.stdout = stdout_file.read()
-        solution.stderr = stderr_file.read()
 
     if os.path.exists(corr_file):
         with warnings.catch_warnings():
@@ -555,14 +557,15 @@ class AstrometrySolution:
 
     @property
     def pixel_scale(self):
-        """Returns the pixel scale."""
+        """Returns the pixel scale, in arcsec per pixel."""
 
         if not self.wcs:
             raise RuntimeError("No solution found.")
 
         tm = self.transformation_matrix
 
-        return numpy.abs(tm[0, 0] * 3600)
+        # The square root of the area of a pixel does not depend on the rotation.
+        return numpy.sqrt(numpy.abs(numpy.linalg.det(tm))) * 3600
 
     def pixel_to_world(self, x: float, y: float):
         """Returns the sky coordinate for a pixel position."""

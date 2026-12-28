@@ -22,7 +22,6 @@ from astropy.wcs import WCS
 from lvmguider import config as lvmguider_config
 from lvmguider import transformations as tr
 
-from .markers import bug
 from .simulation import CAMERA_GEOMETRY, Sky, tan_wcs
 
 
@@ -55,13 +54,11 @@ def test_ag_to_full_frame_custom():
     numpy.testing.assert_allclose(locs, CORNERS + [10, 20])
 
 
-@bug("the rotation is applied in the same direction as in ag_to_full_frame")
-def test_full_frame_to_ag():
-    locs, _ = tr.ag_to_full_frame("sci-e", CORNERS)
+@pytest.mark.parametrize("camera", CAMERA_GEOMETRY)
+def test_full_frame_to_ag(camera: str):
+    locs, _ = tr.ag_to_full_frame(camera, CORNERS)
 
-    numpy.testing.assert_allclose(
-        tr.full_frame_to_ag("sci-e", locs), CORNERS, atol=1e-6
-    )
+    numpy.testing.assert_allclose(tr.full_frame_to_ag(camera, locs), CORNERS, atol=1e-6)
 
 
 @pytest.mark.parametrize(
@@ -146,7 +143,6 @@ def test_get_crota2_negative():
     assert tr.get_crota2(tan_wcs(85, -50, -10, (800, 550))) == pytest.approx(350)
 
 
-@bug("PC is multiplied by the CDELT of the other axis")
 def test_get_crota2_pc_cdelt():
     sin, cos = numpy.sin(numpy.radians(30)), numpy.cos(numpy.radians(30))
 
@@ -309,7 +305,6 @@ def test_solve_camera_unsolved(lvm: SimulatedLVM, solve_field: SolveField):
     assert not tr.solve_camera_with_astrometrynet(file, 85, -50).solved
 
 
-@bug("the limits of the scale are wrong if their mean is not one")
 def test_solve_locs_scale(lvm: SimulatedLVM, solve_field: SolveField):
     lvmguider_config["astrometrynet"].update(
         {"pixel_scale_lo": 1.0, "pixel_scale_hi": 1.2}

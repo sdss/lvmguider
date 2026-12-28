@@ -135,11 +135,16 @@ def get_marginal(
     x = int(x)
     y = int(y)
 
-    marginal = data[
-        y - box_size // 2 : y + box_size // 2 + 1,
-        x - box_size // 2 : x + box_size // 2 + 1,
-    ]
-    marginal = marginal.sum(axis=axis)
+    half = box_size // 2
+    y0, x0 = max(y - half, 0), max(x - half, 0)
+    region = data[y0 : y + half + 1, x0 : x + half + 1]
+
+    # If the box extends beyond the image, the pixels outside of it are zero.
+    box = numpy.zeros((box_size, box_size), dtype=data.dtype)
+    y0, x0 = y0 - (y - half), x0 - (x - half)
+    box[y0 : y0 + region.shape[0], x0 : x0 + region.shape[1]] = region
+
+    marginal = box.sum(axis=axis)
 
     if normalise is not False:
         if normalise is True:

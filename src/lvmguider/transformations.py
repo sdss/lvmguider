@@ -145,8 +145,8 @@ def full_frame_to_ag(camera: str, locs: numpy.ndarray):
     bF = met_data[camera]
     th, Sx, Sz = (numpy.radians(bF[0]), bF[1], bF[2])
 
-    # Rotation matrix
-    M = numpy.array(([numpy.cos(th), -numpy.sin(th)], [numpy.sin(th), numpy.cos(th)]))
+    # Rotation matrix. This is the inverse of the one in ag_to_full_frame.
+    M = numpy.array(([numpy.cos(th), numpy.sin(th)], [-numpy.sin(th), numpy.cos(th)]))
 
     # 2xnPts rotation offset
     rOff = numpy.tile(numpy.array([[800.0, 550.0]]).transpose(), (1, locs.shape[0]))
@@ -246,7 +246,7 @@ def solve_locs(
         ra=ra,
         dec=dec,
         radius=radius,
-        pixel_scale=(upper_bound + lower_bound) / 2,
+        pixel_scale=1.0,  # The factors are the limits, in arcsec per pixel.
         pixel_scale_factor_hi=upper_bound,
         pixel_scale_factor_lo=lower_bound,
         width=midX * 2,
@@ -453,7 +453,8 @@ def get_crota2(wcs: WCS):
     elif wcs.wcs.has_cd():
         cd = wcs.wcs.cd
     elif wcs.wcs.has_pc():
-        cd = wcs.wcs.pc * wcs.wcs.cdelt
+        # Each row, not column, is multiplied by the CDELT of its axis.
+        cd = wcs.wcs.pc * wcs.wcs.cdelt[:, None]
     else:
         raise ValueError("WCS does not have information to determine CROTA2.")
 

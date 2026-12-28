@@ -55,6 +55,13 @@
   * Create the summary files of the night, with the correct exposure numbers, if the tables of some of the co-adds are missing.
   * `coadd_to_database()` uses the exposure number in the name of the file if it is not provided, and fails if there is none, instead of deleting all the data of the telescope.
   * Create the directory for the reprocessed guider files if it does not exist.
+* Sources and astrometry:
+  * Return the output of astrometry.net also if the field is not solved.
+  * Fix the limits of the pixel scale used by astrometry.net if their mean is not one. The default values do not change.
+  * `AstrometrySolution.pixel_scale` does not depend on the rotation of the field.
+  * `get_crota2()` is correct for a WCS with `PC` and different values of `CDELT`.
+  * `full_frame_to_ag()` is the inverse of `ag_to_full_frame()`.
+  * Extract sources close to the border of the image if `exclude_border=False`.
 
 ### ⚙️ Engineering
 

@@ -21,8 +21,6 @@ from lvmguider.extraction import (
     sextractor_quick,
 )
 
-from .markers import bug
-
 
 if TYPE_CHECKING:
     import pathlib
@@ -117,11 +115,15 @@ def test_extract_marginal_limits():
     )
 
 
-@bug("fails if a source is close to the border and exclude_border=False")
 def test_extract_marginal_border():
     image = create_image([*STARS, BORDER_STAR], 1.4, 1.6)
 
-    assert len(extract_marginal(image, exclude_border=False)) == 4
+    sources = extract_marginal(image, exclude_border=False)
+    assert len(sources) == 4
+
+    # The centre is correct although part of the box is outside the image.
+    assert (sources["x1"][0], sources["y1"][0]) == pytest.approx((10, 150), abs=0.1)
+    assert sources["xstd"][0] == pytest.approx(1.4, rel=0.05)
 
 
 def test_extract_marginal_no_sources():
