@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import pathlib
 from time import time
 
@@ -81,6 +82,7 @@ class Focuser:
         plot: bool = True,
         plot_dir: str = "qa/focus",
         require_best_to_be_in_range: bool = True,
+        return_position: float | None = None,
     ) -> tuple[polars.DataFrame, dict]:
         """Performs the focus routine.
 
@@ -114,6 +116,9 @@ class Focuser:
             If `True`, the best focus must be in the range of the focus sweep. If
             that is not the case the focus sweep will be repeaded with the same
             initial guess but twice the step size.
+        return_position
+            The position to which the focuser is moved if the sweep fails. If not
+            provided, uses the position before the sweep.
 
         """
 
@@ -136,56 +141,65 @@ class Focuser:
         )
 
         if numpy.any(focus_grid <= 0):
+            # If the sweep is being repeated the focuser has already moved.
+            if return_position is not None:
+                await self._go_back(command, return_position)
+
             raise ValueError("Focus values out of range.")
 
         source_list: list[polars.DataFrame] = []
         files: list[pathlib.Path] = []
         framenos: list[int] = []
 
-        for focus_position in focus_grid:
-            await self.goto_focus_position(command, float(focus_position))
+        # Read the position before moving, to go back to it if the sweep fails.
+        if return_position is None:
+            return_position = await self.get_focus_position(command)
 
-            step_files, frameno, sources = await cameras.expose(
-                command,
-                exposure_time=exposure_time,
-                extract_sources=True,
-                header_keywords={"ISFSWEEP": True},
-            )
+        async with self._return_on_failure(command, return_position):
+            for focus_position in focus_grid:
+                await self.goto_focus_position(command, float(focus_position))
 
-            files += step_files
-            framenos.append(frameno)
-
-            if sources is None or len(sources) == 0:
-                command.warning(f"No sources detected at {focus_position} DT.")
-                continue
-
-            asources = polars.concat(sources)
-            if len(asources) == 0:
-                command.warning(
-                    f"No sources found for focus position {focus_position} DT. "
-                    "Skipping this point."
+                step_files, frameno, sources = await cameras.expose(
+                    command,
+                    exposure_time=exposure_time,
+                    extract_sources=True,
+                    header_keywords={"ISFSWEEP": True},
                 )
-                continue
 
-            asources = asources.with_columns(dt=polars.lit(float(focus_position)))
+                files += step_files
+                framenos.append(frameno)
 
-            valid = asources.filter(polars.col("valid") == 1)
-            fwhm = float(numpy.percentile(valid["fwhm"].to_numpy(), 25))
-            command.info(
-                focus_point={
-                    "focus": round(focus_position, 2),
-                    "n_sources": len(asources),
-                    "fwhm": round(fwhm, 2),
-                }
-            )
+                if sources is None or len(sources) == 0:
+                    command.warning(f"No sources detected at {focus_position} DT.")
+                    continue
 
-            source_list.append(asources)
+                asources = polars.concat(sources)
+                if len(asources) == 0:
+                    command.warning(
+                        f"No sources found for focus position {focus_position} DT. "
+                        "Skipping this point."
+                    )
+                    continue
 
-        if len(source_list) < 3:
-            raise ValueError("Insufficient number of focus points.")
+                asources = asources.with_columns(dt=polars.lit(float(focus_position)))
 
-        sources = polars.concat(source_list)
-        fit_data = self.fit_focus(sources, fit_method=fit_method)
+                valid = asources.filter(polars.col("valid") == 1)
+                fwhm = float(numpy.percentile(valid["fwhm"].to_numpy(), 25))
+                command.info(
+                    focus_point={
+                        "focus": round(focus_position, 2),
+                        "n_sources": len(asources),
+                        "fwhm": round(fwhm, 2),
+                    }
+                )
+
+                source_list.append(asources)
+
+            if len(source_list) < 3:
+                raise ValueError("Insufficient number of focus points.")
+
+            sources = polars.concat(source_list)
+            fit_data = self.fit_focus(sources, fit_method=fit_method)
 
         focus = fit_data["xmin"]
         if focus < numpy.min(focus_grid) or focus > numpy.max(focus_grid):
@@ -202,9 +216,11 @@ class Focuser:
                     plot=plot,
                     plot_dir=plot_dir,
                     require_best_to_be_in_range=False,
+                    return_position=return_position,
                 )
 
-        await self.goto_focus_position(command, numpy.round(fit_data["xmin"], 2))
+        async with self._return_on_failure(command, return_position):
+            await self.goto_focus_position(command, numpy.round(fit_data["xmin"], 2))
 
         bench_temperature = await self.get_bench_temperature(command)
         command.info(
@@ -249,6 +265,32 @@ class Focuser:
             )
 
         return sources, fit_data
+
+    @contextlib.asynccontextmanager
+    async def _return_on_failure(self, command: GuiderCommand, position: float):
+        """Moves the focuser to a position if the code inside the context fails."""
+
+        try:
+            yield
+        except BaseException:  # Also if the task is cancelled.
+            await self._go_back(command, position)
+            raise
+
+    async def _go_back(self, command: GuiderCommand, position: float):
+        """Moves the focuser to a position after a failed sweep.
+
+        Does not raise an error if it fails, to not hide the original one.
+
+        """
+
+        command.warning(
+            f"The focus sweep failed. Moving the focuser back to {position:.2f} DT."
+        )
+
+        try:
+            await self.goto_focus_position(command, position)
+        except Exception as err:
+            command.warning(f"Failed moving the focuser back: {err}")
 
     async def get_from_temperature(
         self,

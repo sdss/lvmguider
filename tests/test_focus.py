@@ -161,14 +161,113 @@ async def test_focus_bad_range(command: Any, lvm: SimulatedLVM):
     assert positions(lvm) == []
 
 
-async def test_focus_cloudy(command: Any, sky: Sky):
+async def test_focus_cloudy(command: Any, lvm: SimulatedLVM, sky: Sky):
     sky.cloudy = True
+    sky.focus = 34.92
 
     with pytest.raises(ValueError, match="Insufficient number of focus points"):
         await Focuser("sci").focus(command, initial_guess=35)
 
-    # Behaviour decision: the focuser stays at the last position of the sweep.
-    assert sky.focus == pytest.approx(35.6)
+    # The focuser goes back to the position before the sweep.
+    assert len(positions(lvm)) == 8
+    assert sky.focus == 34.92
+    assert "Moving the focuser back to 34.92 DT" in " ".join(command.text("warning"))
+
+
+async def test_focus_exposure_fails(command: Any, lvm: SimulatedLVM, sky: Sky):
+    sky.focus = 34.92
+    lvm.failures["agcam expose"] = 4
+
+    with pytest.raises(RuntimeError, match="Failed while exposing cameras"):
+        await Focuser("sci").focus(command, initial_guess=35)
+
+    assert positions(lvm) == pytest.approx([34.4, 34.92])
+
+
+async def test_focus_repeated_sweep_fails(command: Any, lvm: SimulatedLVM, sky: Sky):
+    """If the sweep is repeated, returns to the position before the first one."""
+
+    sky.focus = 34.92
+    sky.best_focus = 35.9
+
+    focuser = Focuser("sci")
+    fit_focus = focuser.fit_focus
+
+    def fit_and_cover(*args: Any, **kwargs: Any):
+        sky.cloudy = True
+        return fit_focus(*args, **kwargs)
+
+    focuser.fit_focus = fit_and_cover  # ty: ignore[invalid-assignment]
+
+    with pytest.raises(ValueError, match="Insufficient number of focus points"):
+        await focuser.focus(command, initial_guess=35, fit_method="parabola")
+
+    # The second sweep has steps twice as large.
+    assert positions(lvm)[7:10] == pytest.approx([33.8, 34.2, 34.6])
+    assert positions(lvm).count(34.92) == 1
+    assert sky.focus == 34.92
+
+
+async def test_focus_repeated_sweep_out_of_range(
+    command: Any, lvm: SimulatedLVM, sky: Sky
+):
+    sky.focus, sky.best_focus = 1.5, 1.9
+
+    with pytest.raises(ValueError, match="Focus values out of range"):
+        await Focuser("sci").focus(command, initial_guess=1, fit_method="parabola")
+
+    assert len(positions(lvm)) == 8
+    assert sky.focus == 1.5
+
+
+async def test_focus_cancelled(
+    command: Any, lvm: SimulatedLVM, sky: Sky, monkeypatch: pytest.MonkeyPatch
+):
+    sky.focus = 34.92
+
+    async def expose(*args: Any, **kwargs: Any):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(command.actor.cameras, "expose", expose)
+
+    with pytest.raises(asyncio.CancelledError):
+        await Focuser("sci").focus(command, initial_guess=35)
+
+    assert sky.focus == 34.92
+
+
+async def test_focus_cannot_return(command: Any, lvm: SimulatedLVM, sky: Sky):
+    """The original error is reported if the focuser cannot go back."""
+
+    lvm.failures["foc moveAbsolute"] = 2
+
+    with pytest.raises(RuntimeError, match="Failed reaching focus 34.400 DT"):
+        await Focuser("sci").focus(command, initial_guess=35)
+
+    assert "Failed moving the focuser back" in " ".join(command.text("warning"))
+
+
+async def test_focus_unknown_position(command: Any, lvm: SimulatedLVM):
+    """The sweep does not start if the current position cannot be read."""
+
+    lvm.failures["foc getPosition"] = 1
+
+    with pytest.raises(RuntimeError, match="Failed retrieving position"):
+        await Focuser("sci").focus(command, initial_guess=35)
+
+    assert positions(lvm) == []
+
+
+async def test_focus_fails_after_sweep(command: Any, lvm: SimulatedLVM, sky: Sky):
+    """The best focus is kept if there is an error after finding it."""
+
+    sky.focus, sky.best_focus = 34, 35.12
+    lvm.failures["telemetry status"] = 1
+
+    with pytest.raises(RuntimeError, match="Failed retrieving temperature"):
+        await Focuser("sci").focus(command, initial_guess=35)
+
+    assert sky.focus == pytest.approx(35.12, abs=0.1)
 
 
 async def test_focuser_errors(command: Any, lvm: SimulatedLVM):
