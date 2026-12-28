@@ -442,7 +442,7 @@ def solve_camera_with_astrometrynet(
 
 
 def get_crota2(wcs: WCS):
-    """Determines the ``CROTA2`` angle, in degrees, from a CD matrix."""
+    """Determines the ``CROTA2`` angle from a CD matrix, in degrees, from 0 to 360."""
 
     cd: ARRAY_2D_F32
 
@@ -456,7 +456,9 @@ def get_crota2(wcs: WCS):
         raise ValueError("WCS does not have information to determine CROTA2.")
 
     crota2 = numpy.degrees(numpy.arctan2(-cd[0, 1], cd[1, 1]))
-    return float(crota2 if crota2 > 0 else crota2 + 360)
+
+    # The second modulo is for tiny negative angles, for which the first returns 360.
+    return float(crota2 % 360 % 360)
 
 
 def match_with_gaia(

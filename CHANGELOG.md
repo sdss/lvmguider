@@ -23,6 +23,7 @@
 * Subtract the dark before extracting the sources. Previously it was only used to measure the zero points. The measured FWHM is about 8% smaller, and some faint stars may no longer be detected.
 * The `guide` command fails, instead of finishing successfully, if it is rejected because the guider is not idle.
 * If a focus sweep fails or is cancelled, move the focuser back to its position before the sweep. The sweep does not start if that position cannot be read.
+* The position angle of a field that is not rotated is 0, not 360.
 
 ### ⚙️ Engineering
 

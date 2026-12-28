@@ -134,9 +134,16 @@ def test_get_crota2_keyword():
     assert tr.get_crota2(wcs) == 30
 
 
-def test_get_crota2_zero():
-    # Behaviour decision: a field that is not rotated returns 360.
-    assert tr.get_crota2(tan_wcs(85, -50, 0, (800, 550))) == 360
+@pytest.mark.parametrize("angle", [0, 360, -1e-15, 1e-15])
+def test_get_crota2_zero(angle: float):
+    pa = tr.get_crota2(tan_wcs(85, -50, angle, (800, 550)))
+
+    assert pa == pytest.approx(0, abs=1e-10)
+    assert pa >= 0
+
+
+def test_get_crota2_negative():
+    assert tr.get_crota2(tan_wcs(85, -50, -10, (800, 550))) == pytest.approx(350)
 
 
 @bug("PC is multiplied by the CDELT of the other axis")
