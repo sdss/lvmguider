@@ -2,6 +2,10 @@
 
 ## Next release
 
+### 🔧 Fixed
+
+* [#45](https://github.com/sdss/lvmguider/pull/45): Create the summary files of the night if the exposure number is larger than 32767. The type of the `spec_frameno` column is now `Int32`.
+
 ### ⚙️ Engineering
 
 * [#44](https://github.com/sdss/lvmguider/pull/44): Prepare the repository for development with AI agents:

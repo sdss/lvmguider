@@ -486,7 +486,7 @@ def create_summary_file(
 
         if spec_framenos is not None and len(spec_framenos) > 0:
             df["spec_frameno"] = spec_framenos[ii]
-            df["spec_frameno"] = df["spec_frameno"].astype("Int16")
+            df["spec_frameno"] = df["spec_frameno"].astype("Int32")
 
         dfs.append(df)
 
