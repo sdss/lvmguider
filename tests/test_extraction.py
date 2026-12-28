@@ -90,7 +90,6 @@ def test_extract_marginal():
     assert (sources["valid"] == 1).all()
 
 
-@bug("the fits along the x and y axes are swapped")
 def test_extract_marginal_axes():
     sources = extract_marginal(create_image(STARS, 1.4, 2.0))
 
@@ -98,7 +97,6 @@ def test_extract_marginal_axes():
     assert sources["ystd"].to_list() == pytest.approx([2.0] * 3, rel=0.05)
 
 
-@bug("the fitted centre uses the profile along the other axis")
 def test_extract_marginal_centres():
     sources = extract_marginal(create_image(STARS, 1.4, 1.6))
 

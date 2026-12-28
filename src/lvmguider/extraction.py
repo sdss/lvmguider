@@ -222,10 +222,11 @@ def fit_gaussian_to_marginal(
 
     rms = numpy.sqrt(numpy.sum((marginal - gg(xx)) ** 2) / (len(xx) - 1))
 
+    # Collapsing the image along the first axis returns the profile along x.
     if axis == 0:
-        mean = y + gg.mean - box_size // 2
-    else:
         mean = x + gg.mean - box_size // 2
+    else:
+        mean = y + gg.mean - box_size // 2
 
     return (mean, gg.stddev.value, rms, valid)
 
@@ -325,7 +326,7 @@ def extract_marginal(
     sub = data - back.back()
     assert sub is not None
 
-    for axis, ax in [(1, "x"), (0, "y")]:
+    for axis, ax in [(0, "x"), (1, "y")]:
         fits_ax = [
             fit_gaussian_to_marginal(sub, x, y, box_size, axis=axis, sigma_0=sigma_0)
             for x, y in detections.select("x", "y").iter_rows()
@@ -424,10 +425,10 @@ def _plot_one_page(
                 row["x"],
                 row["y"],
                 box_size,
-                axis=0 if axis == "y" else 1,
+                axis=0 if axis == "x" else 1,
             )
 
-            xx = numpy.arange(marginal.size) + row[axis] - box_size // 2
+            xx = numpy.arange(marginal.size) + int(row[axis]) - box_size // 2
             ax[ii][col_ax].plot(
                 xx,
                 marginal,

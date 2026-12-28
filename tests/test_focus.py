@@ -66,7 +66,7 @@ def create_data(
     scatter = numpy.linspace(-0.01, 0.01, n_sources) if n_sources > 1 else [0]
     return polars.DataFrame(
         [
-            {"dt": dt, "fwhm": value + delta, "xrms": 0.1, "valid": 1}
+            {"dt": dt, "fwhm": value + delta, "yrms": 0.1, "valid": 1}
             for dt, value in zip(focus, fwhm, strict=True)
             for delta in scatter
         ]

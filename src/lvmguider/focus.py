@@ -363,10 +363,12 @@ class Focuser:
         sources_valid = sources.filter(polars.col("valid") == 1)
 
         if fit_method == "parabola":
+            # The residuals along either axis can be used as weights. These are the
+            # ones that have always been used, although the column was called xrms.
             a, b, c, R2 = fit_parabola(
                 sources_valid["dt"].to_list(),
                 sources_valid["fwhm"].to_list(),
-                sources_valid["xrms"].to_list(),
+                sources_valid["yrms"].to_list(),
             )
 
             xmin = -b / 2 / a
