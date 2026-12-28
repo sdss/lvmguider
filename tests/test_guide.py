@@ -340,9 +340,10 @@ async def test_guide_when_not_idle(actor):
 
     second = await run(actor, "guide 10 -30")
 
-    # Behaviour decision: it finishes, although it did not do anything.
-    assert second.status.did_succeed
-    assert "Guider is not idle. Stop the guide loop." in texts(second)
+    assert second.status.did_fail
+    assert second.replies.get("error") == "Guider is not idle. Stop the guide loop."
+
+    # The first command is still running.
     assert not command.done()
 
     await run(actor, "stop")

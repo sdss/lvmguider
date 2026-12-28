@@ -21,6 +21,7 @@
   * Sort the summary files of the night by telescope and frame number.
   * Fix co-adding guider frames without cameras, querying a field without Gaia sources, and reprocessing old frames that cannot be solved.
 * Subtract the dark before extracting the sources. Previously it was only used to measure the zero points. The measured FWHM is about 8% smaller, and some faint stars may no longer be detected.
+* The `guide` command fails, instead of finishing successfully, if it is rejected because the guider is not idle.
 
 ### ⚙️ Engineering
 

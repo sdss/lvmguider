@@ -96,7 +96,7 @@ async def guide(
     command.actor.guider = guider
 
     if actor.status & GuiderStatus.NON_IDLE:
-        return command.finish("Guider is not idle. Stop the guide loop.")
+        return command.fail("Guider is not idle. Stop the guide loop.")
 
     await wait_until_cameras_are_idle(command)
 
