@@ -578,14 +578,9 @@ echo "Field solved"
     def save_solution(path: pathlib.Path, name: str, wcs: WCS):
         """Stores the solution for a frame."""
 
-        # The guider subtracts 0.5 from the sep pixels (first one is zero) and
-        # astrometry.net assumes that the first pixel is one.
-        solution = wcs.deepcopy()
-        solution.wcs.crpix = solution.wcs.crpix - 1.5
-
         file = path / ".solutions" / f"{name}.wcs"
         file.parent.mkdir(exist_ok=True)
-        solution.to_header(relax=True).tofile(file, overwrite=True)
+        wcs.to_header(relax=True).tofile(file, overwrite=True)
 
 
 class SimulatedDatabase:

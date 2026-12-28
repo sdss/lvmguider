@@ -426,8 +426,10 @@ def solve_camera_with_astrometrynet(
     if isinstance(input, (str, pathlib.Path)):
         input = extract_sources(input)
 
-    # We want centre of pixel to be (0.5, 0.5)
-    locs_i = input.select(polars.col("x", "y") - 0.5, "flux")
+    # For sep the centre of the first pixel is (0, 0), but for astrometry.net it is
+    # (1, 1), as in the FITS standard. With this the WCS has the same convention as
+    # those from wcs_from_gaia.
+    locs_i = input.select(polars.col("x", "y") + 1, "flux")
 
     camera_solution = solve_locs(
         locs_i,
@@ -474,7 +476,8 @@ def match_with_gaia(
     ----------
     wcs
         The WCS associated with the detections. Used to determine pixels on the
-        image frame.
+        image frame. It must follow the FITS standard, in which the centre of the
+        first pixel is ``(1, 1)``.
     sources
         A data frame with extracted sources.
     gaia_sources
@@ -509,9 +512,10 @@ def match_with_gaia(
     if gaia_sources is None:
         gaia_sources = get_gaia_sources(wcs, db_connection_params=db_connection_params)
 
-    # Match detections with Gaia sources. Take into account proper motions.
+    # Match detections with Gaia sources. Take into account proper motions. The
+    # coordinates need double precision. With single precision the error is 0.1 arcsec.
     ra_gaia, dec_gaia, pmra, pmdec = (
-        gaia_sources[column].cast(polars.Float32).to_numpy()
+        gaia_sources[column].cast(polars.Float64).to_numpy()
         for column in ["ra", "dec", "pmra", "pmdec"]
     )
 
@@ -521,10 +525,9 @@ def match_with_gaia(
     ra_epoch = ra_gaia + pmra_gaia / numpy.cos(numpy.radians(dec_gaia)) * epoch_diff
     dec_epoch = dec_gaia + pmdec_gaia * epoch_diff
 
-    # Calculate x/y pixels of the Gaia detections. We use origin 0 but the
-    # sep/SExtractor x/y in sources assume that the centre of the lower left
-    # pixel is (1,1) so we adjust the returned pixel values.
-    gaia_pixels = numpy.column_stack(wcs.wcs_world2pix(ra_epoch, dec_epoch, 0)) + 0.5
+    # Calculate x/y pixels of the Gaia detections. We use origin 0 because for sep the
+    # centre of the lower left pixel is (0, 0).
+    gaia_pixels = numpy.column_stack(wcs.wcs_world2pix(ra_epoch, dec_epoch, 0))
     pixels = sources.select("x", "y").to_numpy()
 
     dd, ii = KDTree(gaia_pixels).query(pixels)
@@ -536,8 +539,8 @@ def match_with_gaia(
 
     # Get the Gaia rows for the valid matches, with the row of the matching source.
     matches = gaia_sources[ii].with_columns(
-        polars.Series("ra_epoch", ra_epoch[ii], dtype=polars.Float32),
-        polars.Series("dec_epoch", dec_epoch[ii], dtype=polars.Float32),
+        polars.Series("ra_epoch", ra_epoch[ii], dtype=polars.Float64),
+        polars.Series("dec_epoch", dec_epoch[ii], dtype=polars.Float64),
         polars.Series("match_sep", match_sep, dtype=polars.Float32),
         polars.Series("row", numpy.flatnonzero(valid), dtype=polars.UInt32),
     )

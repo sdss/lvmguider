@@ -103,7 +103,7 @@ def test_quick(
     assert "Field solved" in solution.stdout
     assert solution.stars is None
 
-    coords: Any = solution.pixel_to_world(798.5, 548.5)
+    coords: Any = solution.pixel_to_world(800, 550)
     assert (coords.ra.deg, coords.dec.deg) == pytest.approx((85, -50), abs=1e-6)
 
     backend = root.with_suffix(".cfg").read_text().splitlines()

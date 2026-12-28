@@ -165,11 +165,7 @@ def create_sources(sky: Sky, camera: str = "east") -> tuple[polars.DataFrame, WC
     sources = polars.DataFrame(pixels, schema=["x", "y"])
     sources = sources.with_columns(flux=100.0)
 
-    # match_with_gaia adds 0.5 to the pixels from a WCS.
-    wcs = sky.camera_wcs(camera)
-    wcs.wcs.crpix = wcs.wcs.crpix - 0.5
-
-    return sources, wcs
+    return sources, sky.camera_wcs(camera)
 
 
 def test_match_with_gaia(sky: Sky, database: SimulatedDatabase):
@@ -190,12 +186,14 @@ def test_match_with_gaia(sky: Sky, database: SimulatedDatabase):
     assert matched["source_id"].to_list() == expected
     assert matched["match_sep"][3] is None
 
-    # The coordinates have single precision, which is about 0.2 arcsec.
-    assert (matched["match_sep"].drop_nulls() < 0.4).all()
+    # The WCS and the detections use the same convention, and there is no loss of
+    # precision.
+    assert (matched["match_sep"].drop_nulls() < 1e-3).all()
+    assert matched["ra_epoch"].dtype == matched["dec_epoch"].dtype == polars.Float64
 
     matches, n_matches = tr.match_with_gaia(wcs, sources, max_separation=20)
     assert n_matches == matches["match_sep"].count() == 20
-    assert matches["match_sep"][3] == pytest.approx(10.09, abs=0.4)
+    assert matches["match_sep"][3] == pytest.approx(10.09, abs=1e-3)
 
 
 def test_match_with_gaia_source_id(sky: Sky):
@@ -283,6 +281,12 @@ def test_solve_camera(
 
     assert solution.solved
     assert len(solve_field.calls) == 1
+
+    # The first pixel is (0, 0) in the detections and (1, 1) for astrometry.net.
+    detections = tr.extract_sources(file).select("x", "y").to_numpy()
+    numpy.testing.assert_allclose(
+        solution.xyls.select("x", "y").to_numpy(), detections + 1, atol=1e-6
+    )
 
     options = solve_field.calls[0].split()
     expected = {

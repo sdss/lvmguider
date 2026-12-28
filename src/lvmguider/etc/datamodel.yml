@@ -73,8 +73,8 @@ SOURCES:
   pmra: Float32
   pmdec: Float32
   phot_g_mean_mag: Float32
-  ra_epoch: Float32
-  dec_epoch: Float32
+  ra_epoch: Float64
+  dec_epoch: Float64
   lmag_ab: Float32
   lflux: Float32
   match_sep: Float32

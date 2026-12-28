@@ -486,8 +486,8 @@ def extract_sources(
     -------
     sources
         A data frame with the extracted sources along with their full frame
-        coordinates. Note that in SExtractor fashion, all the pixel coordinates
-        assume that the centre of the lower left pixel is ``(1, 1)``.
+        coordinates. Note that, as in ``sep``, all the pixel coordinates assume
+        that the centre of the lower left pixel is ``(0, 0)``.
 
     """
 

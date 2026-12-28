@@ -8,8 +8,10 @@
 
 """Tests of the format of the tables, which are read by other products.
 
-The files in ``tests/data`` were created from the same simulated exposure with the last
-version that used ``pandas``, at commit a8d59f8.
+The files in ``tests/data`` were created from the same simulated exposure. The one with
+the guider data is from the last version that used ``pandas``, at commit a8d59f8. The
+others were updated when the pixel convention and the precision of the coordinates used
+to match the sources with Gaia were fixed.
 
 """
 

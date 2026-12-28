@@ -55,7 +55,7 @@ Keep changes small, correct, and consistent with the existing architecture. Pref
 - Do not hardcode values that belong in the configuration, such as thresholds, tolerances, and paths.
 - Do not block the event loop. Run blocking or CPU-heavy work with `run_in_executor()`. Functions that run in an executor cannot use the actor or the command.
 - Setting `actor.status` outputs the status; `actor._status` changes it silently. Use the latter for the intermediate steps when changing several bits.
-- Pixel conventions are not uniform (`sep`, astrometry.net, and FITS WCS). Check the comments and the tests before changing an offset of 0.5 or 1 pixels.
+- The pixels of the detections (`sep`) start at zero, but those of astrometry.net and the WCS follow the FITS standard and start at one. Use an origin of 0 to convert between a WCS and detections, and do not add other offsets. In files written by 0.9.0 and earlier, the WCS from astrometry.net (`WCSMODE='astrometrynet'`) is shifted by 1.5 pixels in each axis.
 - Do not run code that connects to the actors or the database, or the scripts in `scripts/`, unless explicitly asked. At the observatory it controls real hardware.
 - Avoid unrelated refactors or broad cleanup in the same patch.
 - Add or update tests for any bug fix or feature change that affects runtime behaviour. Tests must not require RabbitMQ, a database, astrometry.net, `/data`, or any hardware.
@@ -107,7 +107,7 @@ The tests run the real code against a simulation of everything that is outside o
 - `tests/conftest.py` defines the fixtures. Those that isolate the tests are always used: there is no network, `/data` is a temporary directory, the configuration is restored, and time is simulated. `asyncio.sleep()` returns immediately but the clock advances.
 - `actor` is a guider actor connected to the simulation. Send it commands with `command = await actor.invoke_mock_command("guide 85 -50 --one")` and wait for them with `await command`. `command` is a simpler replacement to call methods directly.
 - `exposure` is a copy of the frames taken during a spectrograph exposure, and `coadded` the result of co-adding them. The latter is shared: do not modify it.
-- `tests/data` has tables created by the last version that used `pandas`, from the same simulated exposure. `tests/test_tables.py` checks that the format and values of the files do not change.
+- `tests/data` has reference tables from the same simulated exposure. `tests/test_tables.py` checks that the format and values of the files do not change. Update them only if a change is intended, after checking the differences in each column.
 - The simulated actors and database are written from their use in this package. If the commands, keywords, or tables of the real ones change, the tests will not notice.
 
 Tests that describe the correct behaviour but fail due to a known bug are marked with `@bug("reason")`, from `tests/markers.py`. It is a strict `xfail`: when the bug is fixed the test fails until the mark is removed, so remove it in the same change. Use `uv run pytest -rx` to list the known bugs, and `--runxfail` to run them as normal tests and see how they fail. Do not write a passing test for a behaviour that is known to be wrong. Comments that start with `Behaviour decision` indicate that the current behaviour is tested but it may not be intended.
