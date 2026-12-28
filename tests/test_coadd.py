@@ -396,9 +396,13 @@ def test_summary_file(tmp_path: pathlib.Path):
     assert len(pandas.read_parquet(tmp_path / "a/b.parquet")) == 3
 
 
-@bug("the exposure number does not fit in an Int16, so the summary is not created")
 def test_summary_file_large_exposure_number(tmp_path: pathlib.Path):
     assert summarise(tmp_path, {66934: [1]}).spec_frameno.tolist() == [66934]
+
+    # The number is also correct in the file.
+    summary = pandas.read_parquet(tmp_path / "a/b.parquet")
+    assert summary.spec_frameno.tolist() == [66934]
+    assert summary.spec_frameno.dtype == "Int32"
 
 
 @bug("the result of sorting the table is discarded")

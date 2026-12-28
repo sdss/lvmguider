@@ -812,6 +812,6 @@ class Guider:
                     dataframe_to_database,
                     pandas.concat(camera_frame_dfs, axis=0, ignore_index=True),
                     config["database"]["agcam_frame_table"],
-                    delete_columns=["frameno", "telescope", "camera"],
+                    delete_columns=["mjd", "frameno", "telescope", "camera"],
                     raise_on_error=False,
                 )

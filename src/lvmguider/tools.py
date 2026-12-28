@@ -931,8 +931,10 @@ def dataframe_to_database(
         ``schema.table_name``.
     delete_columns
         If set, a column or list of columns in the data frame for removing existing
-        entries in the database table. For each unique value in the column, entries
-        with that value on the database are removed before inserting.
+        entries in the database table. For each unique value in the column, or unique
+        combination of values if there are several columns, entries with those values
+        on the database are removed before inserting. If the insertion fails, the
+        existing entries are not removed.
     raise_on_error
         If `True`, raises an error if the connection to the database fails or the
         ingestion produces an error. If `False`, logs the error and returns.
@@ -965,18 +967,20 @@ def dataframe_to_database(
     table.bind(conn)
 
     try:
-        if delete_columns is not None:
-            if isinstance(delete_columns, str):
-                delete_columns = [delete_columns]
+        # Use a transaction to keep the existing rows if the new ones are not inserted.
+        with conn.atomic():
+            if delete_columns is not None:
+                if isinstance(delete_columns, str):
+                    delete_columns = [delete_columns]
 
-            uniq = zip(*[df[col].astype("object").unique() for col in delete_columns])
-            for values in list(uniq):
-                query = table.delete()
-                for icol, value in enumerate(values):
-                    query = query.where(getattr(table, delete_columns[icol]) == value)
-                query.execute()
+                uniq = df[delete_columns].drop_duplicates().astype("object")
+                for values in uniq.itertuples(index=False, name=None):
+                    query = table.delete()
+                    for column, value in zip(delete_columns, values):
+                        query = query.where(getattr(table, column) == value)
+                    query.execute()
 
-        table.insert(records).execute()
+            table.insert(records).execute()
 
         conn.close()
 

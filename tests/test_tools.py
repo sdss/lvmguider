@@ -274,7 +274,6 @@ def test_dataframe_to_database(database: SimulatedDatabase):
     assert all(connection.is_closed() for connection in database.databases)
 
 
-@bug("only deletes the combinations of the first unique values of each column")
 def test_dataframe_to_database_several_columns(database: SimulatedDatabase):
     for _ in range(2):
         tools.dataframe_to_database(
@@ -282,6 +281,21 @@ def test_dataframe_to_database_several_columns(database: SimulatedDatabase):
         )
 
     assert len(database.table(TABLE)) == 2
+
+
+def test_dataframe_to_database_only_combinations(database: SimulatedDatabase):
+    """Only the combinations in the data are deleted, not all the possible ones."""
+
+    data = pandas.DataFrame({"frameno": [1, 1, 2, 2], "telescope": ["sci", "spec"] * 2})
+    tools.dataframe_to_database(data, TABLE)
+
+    # Replace (1, sci) and (2, spec). The types are those of the real tables.
+    new = data.iloc[[0, 3]].assign(camera="new")
+    new = new.astype({"frameno": "int16[pyarrow]", "telescope": "string[pyarrow]"})
+    tools.dataframe_to_database(new, TABLE, delete_columns=["frameno", "telescope"])
+
+    table = database.table(TABLE).sort_values(["frameno", "telescope"])
+    assert table.camera.fillna("old").tolist() == ["new", "old", "old", "new"]
 
 
 def test_dataframe_to_database_bad_column(database: SimulatedDatabase, logs: list[str]):
@@ -294,7 +308,6 @@ def test_dataframe_to_database_bad_column(database: SimulatedDatabase, logs: lis
     assert "Error inserting data into database" in logs[-1]
 
 
-@bug("the rows are deleted even if the new ones cannot be inserted")
 def test_dataframe_to_database_atomic(database: SimulatedDatabase):
     tools.dataframe_to_database(FRAMES, TABLE)
     tools.dataframe_to_database(
