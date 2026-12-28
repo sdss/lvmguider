@@ -14,8 +14,8 @@ import warnings
 from typing import TYPE_CHECKING, Any
 
 import numpy
-import pandas
 import peewee
+import polars
 import pytest
 from astropy.io import fits
 from astropy.time import Time
@@ -230,26 +230,23 @@ def test_get_db_connection_pgpass(
 def test_get_gaia_sources(database: SimulatedDatabase, sky: Sky):
     sources = tools.get_gaia_sources(sky.camera_wcs("east"))
 
-    expected = set(sky.stars.source_id.iloc[:20])
-    assert expected <= set(sources.source_id)
+    expected = set(sky.stars["source_id"][:20])
+    assert expected <= set(sources["source_id"])
     assert {"ra", "dec", "pmra", "pmdec", "lmag_ab", "lflux"} <= set(sources.columns)
 
 
-@bug("the connection to the database is not closed after querying Gaia")
 def test_get_gaia_sources_closes_connection(database: SimulatedDatabase, sky: Sky):
     tools.get_gaia_sources(sky.camera_wcs("east"))
 
     assert all(connection.is_closed() for connection in database.databases)
 
 
-@bug("fails with a KeyError if there are no Gaia sources in the field")
 def test_get_gaia_sources_empty(database: SimulatedDatabase, sky: Sky):
     sky.field = (180, 0, 0)
 
     assert len(tools.get_gaia_sources(sky.camera_wcs("east"))) == 0
 
 
-@bug("peewee.OperationalError is not caught")
 def test_get_gaia_sources_no_connection(database, sky: Sky, monkeypatch):
     fail_to_connect(monkeypatch)
 
@@ -257,7 +254,7 @@ def test_get_gaia_sources_no_connection(database, sky: Sky, monkeypatch):
         tools.get_gaia_sources(sky.camera_wcs("east"))
 
 
-FRAMES = pandas.DataFrame({"frameno": [1, 2], "telescope": ["sci", "sci"]})
+FRAMES = polars.DataFrame({"frameno": [1, 2], "telescope": ["sci", "sci"]})
 TABLE = "lvmopsdb.agcam_frame"
 
 
@@ -270,7 +267,7 @@ def test_dataframe_to_database(database: SimulatedDatabase):
     assert len(database.table(TABLE)) == 4
 
     tools.dataframe_to_database(FRAMES, TABLE, delete_columns="frameno")
-    assert list(database.table(TABLE).frameno) == [1, 2]
+    assert list(database.table(TABLE)["frameno"]) == [1, 2]
     assert all(connection.is_closed() for connection in database.databases)
 
 
@@ -286,20 +283,20 @@ def test_dataframe_to_database_several_columns(database: SimulatedDatabase):
 def test_dataframe_to_database_only_combinations(database: SimulatedDatabase):
     """Only the combinations in the data are deleted, not all the possible ones."""
 
-    data = pandas.DataFrame({"frameno": [1, 1, 2, 2], "telescope": ["sci", "spec"] * 2})
+    data = polars.DataFrame({"frameno": [1, 1, 2, 2], "telescope": ["sci", "spec"] * 2})
     tools.dataframe_to_database(data, TABLE)
 
     # Replace (1, sci) and (2, spec). The types are those of the real tables.
-    new = data.iloc[[0, 3]].assign(camera="new")
-    new = new.astype({"frameno": "int16[pyarrow]", "telescope": "string[pyarrow]"})
+    new = data[[0, 3]].with_columns(polars.col("frameno").cast(polars.Int16))
+    new = new.with_columns(camera=polars.lit("new"))
     tools.dataframe_to_database(new, TABLE, delete_columns=["frameno", "telescope"])
 
-    table = database.table(TABLE).sort_values(["frameno", "telescope"])
-    assert table.camera.fillna("old").tolist() == ["new", "old", "old", "new"]
+    table = database.table(TABLE).sort("frameno", "telescope")
+    assert table["camera"].to_list() == ["new", None, None, "new"]
 
 
 def test_dataframe_to_database_bad_column(database: SimulatedDatabase, logs: list[str]):
-    data = pandas.DataFrame({"bad": [1]})
+    data = polars.DataFrame({"bad": [1]})
 
     with pytest.raises(peewee.OperationalError):
         tools.dataframe_to_database(data, TABLE)
@@ -311,7 +308,7 @@ def test_dataframe_to_database_bad_column(database: SimulatedDatabase, logs: lis
 def test_dataframe_to_database_atomic(database: SimulatedDatabase):
     tools.dataframe_to_database(FRAMES, TABLE)
     tools.dataframe_to_database(
-        FRAMES.assign(bad=1),
+        FRAMES.with_columns(bad=1),
         TABLE,
         delete_columns="frameno",
         raise_on_error=False,
@@ -320,15 +317,13 @@ def test_dataframe_to_database_atomic(database: SimulatedDatabase):
     assert len(database.table(TABLE)) == 2
 
 
-@bug("the connection is not closed if there is an error")
 def test_dataframe_to_database_closes_connection(database: SimulatedDatabase):
-    data = pandas.DataFrame({"bad": [1]})
+    data = polars.DataFrame({"bad": [1]})
     tools.dataframe_to_database(data, TABLE, raise_on_error=False)
 
     assert all(connection.is_closed() for connection in database.databases)
 
 
-@bug("peewee.OperationalError is not caught")
 def test_dataframe_to_database_no_connection(database, monkeypatch, logs: list[str]):
     fail_to_connect(monkeypatch)
     tools.dataframe_to_database(FRAMES, TABLE, raise_on_error=False)
@@ -336,16 +331,7 @@ def test_dataframe_to_database_no_connection(database, monkeypatch, logs: list[s
     assert "Cannot connect to database" in logs[-1]
 
 
-@pytest.mark.parametrize(
-    "index",
-    [
-        [0, 1],
-        pytest.param(
-            [4, 7], marks=bug("the zero points are NaN if the index is not sequential")
-        ),
-    ],
-)
-def test_estimate_zeropoint(index: list[int]):
+def test_estimate_zeropoint():
     """The flux of a Gaussian star is recovered with aperture photometry."""
 
     yy, xx = numpy.mgrid[:200, :200]
@@ -356,17 +342,26 @@ def test_estimate_zeropoint(index: list[int]):
             flux * numpy.exp(-0.5 * r2 / 1.5**2) / (2 * numpy.pi * 1.5**2)
         ).astype("f4")
 
-    sources = pandas.DataFrame(
-        {"x": [50.0, 120.3], "y": [60.0, 90.7], "lmag_ab": [15.0, 13.0]},
-        index=index,
+    # The last two do not have flux and magnitude, respectively.
+    sources = polars.DataFrame(
+        {
+            "x": [50.0, 120.3, 180.0, 50.0],
+            "y": [60.0, 90.7, 20.0, 60.0],
+            "lmag_ab": [15.0, 13.0, 14.0, None],
+        }
     )
     result = tools.estimate_zeropoint(image, sources, gain=5)
 
-    assert list(result.index) == index
-    assert result.ap_flux.tolist() == pytest.approx([1000, 5000], rel=2e-3)
+    assert set(result.dtypes) == {polars.Float32}
+    assert result["ap_flux"].to_list() == pytest.approx([1000, 5000, 0, 1000], rel=2e-3)
 
     zp = [-2.5 * numpy.log10(1000 * 5) - 15, -2.5 * numpy.log10(5000 * 5) - 13]
-    assert result.zp.tolist() == pytest.approx(zp, abs=3e-3)
+    assert result["zp"][:2].to_list() == pytest.approx(zp, abs=3e-3)
+    assert result["zp"][2:].to_list() == [None, None]
+
+    # It also works for a single source.
+    single = tools.estimate_zeropoint(image, sources.head(1), gain=5)
+    assert single["zp"].to_list() == pytest.approx(zp[:1], abs=3e-3)
 
 
 def test_background_subtracted_data(lvm: SimulatedLVM):

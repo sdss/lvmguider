@@ -16,13 +16,13 @@ import re
 from typing import TYPE_CHECKING, Any
 
 import numpy
-import pandas
+import polars
 from astropy.io import fits
 
 from sdsstools.time import get_sjd
 
 from lvmguider import __version__, config
-from lvmguider.dataclasses import CameraSolution
+from lvmguider.dataclasses import CameraSolution, framedata_to_dataframe
 from lvmguider.extraction import extract_sources as extract_sources_func
 from lvmguider.maskbits import GuiderStatus
 from lvmguider.tools import (
@@ -67,7 +67,7 @@ class Cameras:
         extract_sources: bool = False,
         nretries: int = 3,
         header_keywords: dict[str, Any] | None = None,
-    ) -> tuple[list[pathlib.Path], int, list[pandas.DataFrame] | None]:
+    ) -> tuple[list[pathlib.Path], int, list[polars.DataFrame] | None]:
         """Exposes the cameras and returns the filenames."""
 
         if header_keywords is None:
@@ -165,7 +165,7 @@ class Cameras:
 
             headers[fn] = header
 
-        sources: list[pandas.DataFrame] = []
+        sources: list[polars.DataFrame] = []
         if flavour == "object" and extract_sources:
             try:
                 sources = await asyncio.gather(
@@ -177,13 +177,12 @@ class Cameras:
             else:
                 for ifn, fn in enumerate(filenames):
                     sources_path = fn.with_suffix(".parquet")
-                    sources[ifn].to_parquet(sources_path)
+                    sources[ifn].write_parquet(sources_path)
 
                     headers[fn]["SOURCESF"] = sources_path.name
 
         if len(sources) > 0:
-            all_sources = pandas.concat(sources)
-            valid = all_sources.loc[all_sources.valid == 1]
+            valid = polars.concat(sources).filter(polars.col("valid") == 1)
             fwhm = numpy.percentile(valid["fwhm"], 25) if len(valid) > 0 else None
             for fn in filenames:
                 headers[fn]["FWHM"] = fwhm
@@ -219,14 +218,11 @@ class Cameras:
 
         # Store data to DB.
         with elapsed_time(command, "storing lvm.agcam to DB"):
-            camera_frame_dfs = []
-            for fn in filenames:
-                cs = CameraSolution.open(fn)
-                camera_frame_dfs.append(cs.to_framedata().to_dataframe())
+            frames = [CameraSolution.open(fn).to_framedata() for fn in filenames]
 
             await run_in_executor(
                 dataframe_to_database,
-                pandas.concat(camera_frame_dfs, axis=0, ignore_index=True),
+                framedata_to_dataframe(frames),
                 config["database"]["agcam_frame_table"],
                 delete_columns=["mjd", "frameno", "telescope", "camera"],
                 raise_on_error=False,

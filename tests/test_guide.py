@@ -15,7 +15,7 @@ import asyncio
 from typing import TYPE_CHECKING, Any
 
 import numpy
-import pandas
+import polars
 import pytest
 from astropy.io import fits
 
@@ -224,18 +224,18 @@ async def test_files(actor, sky: Sky, lvm: SimulatedLVM):
         assert proc["ZEROPT"] == pytest.approx(-23, abs=0.05)
         assert proc["CTYPE1"] == "RA---TAN"
 
-    sources = pandas.read_parquet(lvm.path / "lvm.sci.guider_00000001.parquet")
-    assert set(sources.camera) == {"east", "west"}
-    assert sources.source_id.notna().sum() >= 30
+    sources = polars.read_parquet(lvm.path / "lvm.sci.guider_00000001.parquet")
+    assert set(sources["camera"]) == {"east", "west"}
+    assert sources["source_id"].count() >= 30
 
 
 async def test_database(actor, database: SimulatedDatabase):
     await run(actor, f"{GUIDE} --one")
 
     frames = database.table("lvmopsdb.agcam_frame")
-    assert set(frames.camera) == {"east", "west"}
-    assert set(frames.frameno) == {1}
-    assert frames.solved.iloc[-2:].all()
+    assert set(frames["camera"]) == {"east", "west"}
+    assert set(frames["frameno"]) == {1}
+    assert all(frames["solved"][-2:])
 
     assert {connection["database"] for connection in database.connections} == {"lvmdb"}
 
@@ -244,7 +244,7 @@ async def test_database_no_duplicates(actor, database: SimulatedDatabase):
     await run(actor, f"{GUIDE} --one")
 
     frames = database.table("lvmopsdb.agcam_frame")
-    assert sorted(frames.camera) == ["east", "west"]
+    assert sorted(frames["camera"]) == ["east", "west"]
 
 
 async def test_no_apply_corrections(actor, sky: Sky, lvm: SimulatedLVM):

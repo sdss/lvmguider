@@ -16,7 +16,6 @@ dependencies = [
     "typing-extensions>=4.5.0",
     "astropy>=6.0.0; python_version < '3.11'",
     "astropy>=7.0.0; python_version >= '3.11'",
-    "pandas>=2.0.0,<3.0.0",
     "sep>=1.4.1",
     "seaborn>=0.13.2",
     "numpy>=2.0.0; python_version >= '3.11'",
@@ -27,12 +26,11 @@ dependencies = [
     "peewee>=3.16.3",
     "pgpasslib>=1.1.0",
     "psycopg2-binary>=2.9.7",
-    "fastparquet>=2023.8.0",
     "watchdog>=3.0.0",
-    "pyarrow>=18.0.0",
     "anyio>=4.15.1",
     "click>=8.0.0",
     "packaging>=23.0",
+    "polars>=2.2.0",
 ]
 
 [project.urls]
@@ -49,7 +47,6 @@ dev = [
     { include-group = "test" },
     "ipython>=8.0.0",
     "ipdb>=0.12.3",
-    "pandas-stubs>=2.0.2.230605",
     "ruff>=0.5.0",
     "ty>=0.0.93",
 ]

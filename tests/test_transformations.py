@@ -13,7 +13,7 @@ import datetime
 from typing import TYPE_CHECKING
 
 import numpy
-import pandas
+import polars
 import pytest
 from astropy.coordinates import FK5, AltAz, EarthLocation, SkyCoord
 from astropy.time import Time
@@ -151,12 +151,12 @@ def test_get_crota2_pc_cdelt():
     assert tr.get_crota2(wcs) == pytest.approx(30)
 
 
-def create_sources(sky: Sky, camera: str = "east") -> tuple[pandas.DataFrame, WCS]:
+def create_sources(sky: Sky, camera: str = "east") -> tuple[polars.DataFrame, WCS]:
     """Detections for the stars in a camera, and a WCS with which they match."""
 
     pixels = sky.pixels(camera)[:20]
-    sources = pandas.DataFrame(pixels, columns=["x", "y"])
-    sources["flux"] = 100.0
+    sources = polars.DataFrame(pixels, schema=["x", "y"])
+    sources = sources.with_columns(flux=100.0)
 
     # match_with_gaia adds 0.5 to the pixels from a WCS.
     wcs = sky.camera_wcs(camera)
@@ -167,24 +167,48 @@ def create_sources(sky: Sky, camera: str = "east") -> tuple[pandas.DataFrame, WC
 
 def test_match_with_gaia(sky: Sky, database: SimulatedDatabase):
     sources, wcs = create_sources(sky)
-    sources["x"] += numpy.where(sources.index == 3, 10, 0)  # Too far
+    x = sources["x"].to_numpy() + 10 * (numpy.arange(20) == 3)  # Too far
+    sources = sources.with_columns(x=x)
 
-    matched, n_matches = tr.match_with_gaia(wcs, sources, concat=True)
+    matched, n_matches = tr.match_with_gaia(wcs, sources)
 
     assert n_matches == 19
     assert len(matched) == 20
-    assert numpy.isnan(matched.source_id[3])
+    assert matched.columns[:3] == ["x", "y", "flux"]
+    assert matched["x"].equals(sources["x"])
 
-    expected = sky.stars.source_id.iloc[:20].drop(3)
-    assert matched.source_id.dropna().tolist() == expected.tolist()
+    # The columns of the source that does not match are null.
+    expected = sky.stars["source_id"][:20].to_list()
+    expected[3] = None
+    assert matched["source_id"].to_list() == expected
+    assert matched["match_sep"][3] is None
 
     # The coordinates have single precision, which is about 0.2 arcsec.
-    assert matched.match_sep.max() < 0.4
+    assert (matched["match_sep"].drop_nulls() < 0.4).all()
 
     matches, n_matches = tr.match_with_gaia(wcs, sources, max_separation=20)
-    assert n_matches == len(matches) == 20
-    assert matches.match_sep[3] == pytest.approx(10.09, abs=0.4)
-    assert "x" not in matches
+    assert n_matches == matches["match_sep"].count() == 20
+    assert matches["match_sep"][3] == pytest.approx(10.09, abs=0.4)
+
+
+def test_match_with_gaia_source_id(sky: Sky):
+    """The Gaia identifiers cannot be converted to floats without losing precision."""
+
+    sources, wcs = create_sources(sky)
+    gaia = sky.stars.with_columns(polars.col("source_id") + 5532158056122665088)
+
+    # Remove one of the stars, so that the column has a null.
+    matched, _ = tr.match_with_gaia(wcs, sources, gaia_sources=gaia[1:])
+    assert matched["source_id"].to_list() == [None, *gaia["source_id"][1:20]]
+
+
+def test_match_with_gaia_no_gaia_sources(sky: Sky):
+    sources, wcs = create_sources(sky)
+    matched, n_matches = tr.match_with_gaia(wcs, sources, gaia_sources=sky.stars[:0])
+
+    assert n_matches == 0
+    assert len(matched) == 20
+    assert matched["source_id"].null_count() == 20
 
 
 def test_match_with_gaia_proper_motion(sky: Sky):
@@ -192,25 +216,30 @@ def test_match_with_gaia_proper_motion(sky: Sky):
 
     # Move the stars to their positions in 2016, 10.04 years before the test.
     years = 10.04
-    gaia = sky.stars.copy()
-    gaia["pmra"], gaia["pmdec"] = 3000.0, -2000.0
-    gaia["ra"] -= 3 * years / 3600 / numpy.cos(numpy.radians(gaia.dec))
-    gaia["dec"] += 2 * years / 3600
+    gaia = sky.stars.with_columns(
+        pmra=3000.0,
+        pmdec=-2000.0,
+        ra=polars.col("ra") - 3 * years / 3600 / polars.col("dec").radians().cos(),
+        dec=polars.col("dec") + 2 * years / 3600,
+    )
 
     _, n_matches = tr.match_with_gaia(wcs, sources, gaia_sources=gaia)
     assert n_matches == 20
 
     _, n_matches = tr.match_with_gaia(
-        wcs, sources, gaia_sources=gaia.assign(pmra=numpy.nan)
+        wcs, sources, gaia_sources=gaia.with_columns(pmra=None)
     )
     assert n_matches < 5
 
 
 def test_wcs_from_gaia(sky: Sky):
     sources, _ = create_sources(sky)
-    sources["ra_epoch"] = sky.stars.ra.iloc[:20]
-    sources["dec_epoch"] = sky.stars.dec.iloc[:20]
-    sources.loc[5, "ra_epoch"] = numpy.nan
+    ra = sky.stars["ra"][:20].to_list()
+    ra[5] = numpy.nan
+    sources = sources.with_columns(
+        polars.Series("ra_epoch", ra),
+        sky.stars["dec"][:20].alias("dec_epoch"),
+    )
 
     wcs = tr.wcs_from_gaia(sources)
 
@@ -220,11 +249,11 @@ def test_wcs_from_gaia(sky: Sky):
     numpy.testing.assert_allclose(ra, ra0, atol=0.01 / 3600)
     numpy.testing.assert_allclose(dec, dec0, atol=0.01 / 3600)
 
-    renamed = sources.rename(columns={"x": "x_ff", "y": "z_ff"})
+    renamed = sources.rename({"x": "x_ff", "y": "z_ff"})
     assert tr.wcs_from_gaia(renamed, ["x_ff", "z_ff"]).wcs.compare(wcs.wcs, 0, 1e-6)
 
     with pytest.raises(RuntimeError, match="Insufficient number of Gaia matches"):
-        tr.wcs_from_gaia(sources.iloc[:4])
+        tr.wcs_from_gaia(sources.head(4))
 
 
 @pytest.mark.parametrize("from_file", [True, False])

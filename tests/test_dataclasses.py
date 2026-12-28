@@ -9,11 +9,12 @@
 from __future__ import annotations
 
 import pathlib
+from types import SimpleNamespace
 
 from typing import TYPE_CHECKING, Any
 
 import numpy
-import pandas
+import polars
 import pytest
 from astropy.io import fits
 
@@ -22,6 +23,7 @@ from lvmguider.dataclasses import (
     CoAdd_CameraSolution,
     GlobalSolution,
     GuiderSolution,
+    framedata_to_dataframe,
 )
 from lvmguider.guider import Guider
 
@@ -51,9 +53,9 @@ async def guided(command: Any, sky: Sky, lvm: SimulatedLVM) -> GuiderSolution:
     return guider.last
 
 
-def sources(**kwargs) -> pandas.DataFrame:
+def sources(**kwargs) -> polars.DataFrame:
     data = {"fwhm": [2.0, 3.0, 4.0], "valid": [1, 1, 1], "zp": [-23.0, -23.2, -23.1]}
-    return pandas.DataFrame({**data, **kwargs})
+    return polars.DataFrame({**data, **kwargs}, strict=False)
 
 
 def coadd_solution(**kwargs) -> CoAdd_CameraSolution:
@@ -102,7 +104,6 @@ async def test_open_guider(guided: GuiderSolution, lvm: SimulatedLVM):
         solution["north"]
 
 
-@bug("the field and the guide mode are not read from the file")
 async def test_open_guider_field(guided: GuiderSolution, lvm: SimulatedLVM):
     solution = GuiderSolution.open(lvm.path / GUIDER_FILE)
 
@@ -110,7 +111,6 @@ async def test_open_guider_field(guided: GuiderSolution, lvm: SimulatedLVM):
     assert solution.guide_mode == "acquisition"
 
 
-@bug("offsets that are exactly zero are read as NaN")
 async def test_open_guider_zero_offset(guided: GuiderSolution, lvm: SimulatedLVM):
     fits.setval(lvm.path / GUIDER_FILE, "OFFDEMEA", value=0.0, extname="GUIDERDATA")
 
@@ -194,7 +194,7 @@ async def test_to_framedata(guided: GuiderSolution, lvm: SimulatedLVM):
     assert frame.sources is solution.sources
     assert frame.data is not None and frame.data.shape == (1100, 1600)
 
-    row = frame.to_dataframe().iloc[0]
+    row = SimpleNamespace(**framedata_to_dataframe([frame]).row(0, named=True))
     assert (row.frameno, row.mjd, row.camera) == (1, 61055, "east")
     assert row.date_obs.startswith("2026-01-15T03:00")
     assert (row.exptime, row.focusdt, row.bentempi, row.bentempo) == (5, 35, 10, 8)
@@ -238,10 +238,9 @@ def test_transparency_warning(zero_point: float | None, expected: bool):
 
 def test_fwhm_warning():
     assert not coadd_solution().fwhm_warning()
-    assert not coadd_solution(sources=sources(fwhm=numpy.nan)).fwhm_warning()
+    assert not coadd_solution(sources=sources(fwhm=[numpy.nan] * 3)).fwhm_warning()
 
 
-@bug("the FWHM of the co-add is compared with itself, so the warning is never raised")
 async def test_fwhm_warning_raised(guided: GuiderSolution, lvm: SimulatedLVM):
     frames = [CameraSolution.open(lvm.path / EAST_FILE).to_framedata()]
     solution = coadd_solution(frames=frames, sources=sources(fwhm=[20.0] * 3))
@@ -249,9 +248,8 @@ async def test_fwhm_warning_raised(guided: GuiderSolution, lvm: SimulatedLVM):
     assert solution.fwhm_warning()
 
 
-@bug("checks the zero point instead of the FWHM")
 def test_fwhm_warning_no_zero_point():
-    assert not coadd_solution(sources=sources(zp=numpy.nan)).fwhm_warning()
+    assert not coadd_solution(sources=sources(zp=[numpy.nan] * 3)).fwhm_warning()
 
 
 async def test_global_solution(guided: GuiderSolution, lvm: SimulatedLVM):
@@ -273,9 +271,9 @@ async def test_global_solution(guided: GuiderSolution, lvm: SimulatedLVM):
     assert solution.pointing == pytest.approx([85, -50])
     assert solution.airmass() == pytest.approx(1.07)
     assert solutions[0].airmass() == pytest.approx(1.07)
-    assert solution.frame_data().camera.tolist() == ["east", "west"]
+    assert solution.frame_data()["camera"].to_list() == ["east", "west"]
 
-    row = solution.guider_data().iloc[0]
+    row = SimpleNamespace(**solution.guider_data().row(0, named=True))
     assert (row.frameno, row.telescope, row.mjd) == (1, "sci", 61055)
     assert (row.ra_field, row.dec_field, row.pa_field) == (85, -50, 0)
     assert row.guide_mode == "acquisition"
@@ -290,7 +288,6 @@ def test_frame_data_empty():
     assert len(coadd_solution().frame_data()) == 0
 
 
-@bug("fails if a guider solution does not have cameras")
 def test_guider_data_without_cameras():
     guider = GuiderSolution(
         frameno=1, telescope="sci", solutions=[], guide_pixel=numpy.array([1, 1])
@@ -299,4 +296,9 @@ def test_guider_data_without_cameras():
         telescope="sci", coadd_solutions=[coadd_solution()], guider_solutions=[guider]
     )
 
-    assert len(solution.guider_data()) == 1
+    assert len(solution.sources) == 3
+    assert len(guider.sources) == 0
+
+    data = solution.guider_data().row(0, named=True)
+    assert data["frameno"] == 1
+    assert data["mjd"] is None and data["airmass"] is None

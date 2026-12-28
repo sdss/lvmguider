@@ -11,11 +11,10 @@ from __future__ import annotations
 import datetime
 import pathlib
 
-from typing import Any, cast
+from typing import Any
 
 import numpy
-import numpy.typing as npt
-import pandas
+import polars
 from astropy.coordinates import EarthLocation, SkyCoord
 from astropy.time import Time
 from astropy.utils.iers import conf
@@ -26,7 +25,8 @@ from scipy.spatial import KDTree
 from lvmguider import config
 from lvmguider.astrometrynet import AstrometrySolution, astrometrynet_quick
 from lvmguider.extraction import extract_sources
-from lvmguider.types import ARRAY_1D_F32, ARRAY_2D_F32
+from lvmguider.tools import nan_to_null
+from lvmguider.types import ARRAY_2D_F32
 
 
 # Prevent astropy from downloading data.
@@ -162,7 +162,7 @@ def full_frame_to_ag(camera: str, locs: numpy.ndarray):
 
 
 def solve_locs(
-    locs: pandas.DataFrame,
+    locs: polars.DataFrame,
     ra: float,
     dec: float,
     full_frame=True,
@@ -180,7 +180,7 @@ def solve_locs(
     Parameters
     ----------
     locs
-        A Pandas DataFrame of ``x``, ``y``, and ``flux`` star locations.
+        A data frame of ``x``, ``y``, and ``flux`` star locations.
     ra
         The estimated RA of the field.
     dec
@@ -237,9 +237,8 @@ def solve_locs(
     index_paths = index_paths or index_paths_default
     scales = scales or {5200: [4, 5, 6]}
 
-    locs = locs.copy()
     if full_frame:
-        locs = locs.rename(columns={"x_full": "x", "y_full": "y"})
+        locs = locs.rename({"x_full": "x", "y_full": "y"}, strict=False)
 
     solution = astrometrynet_quick(
         index_paths,
@@ -397,7 +396,7 @@ def delta_radec2mot_axis(
 
 
 def solve_camera_with_astrometrynet(
-    input: pandas.DataFrame | pathlib.Path | str,
+    input: polars.DataFrame | pathlib.Path | str,
     ra: float,
     dec: float,
     solve_locs_kwargs: dict | None = None,
@@ -407,7 +406,7 @@ def solve_camera_with_astrometrynet(
     Parameters
     ----------
     input
-        The input data. This is normally a Pandas data frame, the result of
+        The input data. This is normally a data frame, the result of
         running `.extract_sources` on an image. It can also be a path to
         a file, in which case sources will be extracted here.
     ra,dec
@@ -427,10 +426,8 @@ def solve_camera_with_astrometrynet(
     if isinstance(input, (str, pathlib.Path)):
         input = extract_sources(input)
 
-    sources = input.copy()
-
-    locs_i = sources.loc[:, ["x", "y", "flux"]].copy()
-    locs_i.loc[:, ["x", "y"]] -= 0.5  # We want centre of pixel to be (0.5, 0.5)
+    # We want centre of pixel to be (0.5, 0.5)
+    locs_i = input.select(polars.col("x", "y") - 0.5, "flux")
 
     camera_solution = solve_locs(
         locs_i,
@@ -464,12 +461,11 @@ def get_crota2(wcs: WCS):
 
 def match_with_gaia(
     wcs: WCS,
-    sources: pandas.DataFrame,
-    gaia_sources: pandas.DataFrame | None = None,
+    sources: polars.DataFrame,
+    gaia_sources: polars.DataFrame | None = None,
     max_separation: float = 2,
-    concat: bool = False,
     db_connection_params: dict[str, Any] | None = None,
-) -> tuple[pandas.DataFrame, int]:
+) -> tuple[polars.DataFrame, int]:
     """Match detections to Gaia sources using nearest neighbours.
 
     Parameters
@@ -484,9 +480,6 @@ def match_with_gaia(
         will be queried from the database.
     max_separation
         Maximum separation between detections and matched Gaia sources, in arcsec.
-    concat
-        If `True`, the returned data frame is the input ``sources`` concatenated
-        with the match information.
     db_connection_params
         Database connection parameters to pass to `.get_gaia_sources` if
         ``gaia_sources`` are not passed.
@@ -494,7 +487,9 @@ def match_with_gaia(
     Returns
     -------
     matches
-        A tuple with the matched data frame and the number of matches.
+        A tuple with the number of matches and, before it, the input ``sources`` with
+        the columns of the matched Gaia source, its coordinates in the current epoch,
+        and the separation. They are null for the sources that are not matched.
 
     """
 
@@ -512,14 +507,11 @@ def match_with_gaia(
     if gaia_sources is None:
         gaia_sources = get_gaia_sources(wcs, db_connection_params=db_connection_params)
 
-    sources = sources.copy()
-    gaia_sources = gaia_sources.copy()
-
     # Match detections with Gaia sources. Take into account proper motions.
-    ra_gaia: ARRAY_1D_F32 = gaia_sources.ra.to_numpy(numpy.float32)
-    dec_gaia: ARRAY_1D_F32 = gaia_sources.dec.to_numpy(numpy.float32)
-    pmra: ARRAY_1D_F32 = gaia_sources.pmra.to_numpy(numpy.float32)
-    pmdec: ARRAY_1D_F32 = gaia_sources.pmdec.to_numpy(numpy.float32)
+    ra_gaia, dec_gaia, pmra, pmdec = (
+        gaia_sources[column].cast(polars.Float32).to_numpy()
+        for column in ["ra", "dec", "pmra", "pmdec"]
+    )
 
     pmra_gaia = numpy.nan_to_num(pmra) / 1000 / 3600  # deg/yr
     pmdec_gaia = numpy.nan_to_num(pmdec) / 1000 / 3600
@@ -527,63 +519,63 @@ def match_with_gaia(
     ra_epoch = ra_gaia + pmra_gaia / numpy.cos(numpy.radians(dec_gaia)) * epoch_diff
     dec_epoch = dec_gaia + pmdec_gaia * epoch_diff
 
-    gaia_sources["ra_epoch"] = ra_epoch
-    gaia_sources["dec_epoch"] = dec_epoch
-
     # Calculate x/y pixels of the Gaia detections. We use origin 0 but the
     # sep/SExtractor x/y in sources assume that the centre of the lower left
     # pixel is (1,1) so we adjust the returned pixel values.
-    xpix, ypix = wcs.wcs_world2pix(ra_epoch, dec_epoch, 0)
-    gaia_sources["xpix"] = xpix + 0.5
-    gaia_sources["ypix"] = ypix + 0.5
+    gaia_pixels = numpy.column_stack(wcs.wcs_world2pix(ra_epoch, dec_epoch, 0)) + 0.5
+    pixels = sources.select("x", "y").to_numpy()
 
-    tree = KDTree(gaia_sources.loc[:, ["xpix", "ypix"]].to_numpy())
-    dd, ii = tree.query(sources.loc[:, ["x", "y"]].to_numpy())
-    dd, ii = cast(ARRAY_1D_F32, dd), cast(npt.NDArray[numpy.int32], ii)
-
+    dd, ii = KDTree(gaia_pixels).query(pixels)
     valid = dd < max_separation
+    ii = ii[valid]
 
-    # Get Gaia rows for the valid matches. Change their indices to those
-    # of their matching sources (which are 0..len(sources)-1 since we reindexed).
-    matches: pandas.DataFrame = gaia_sources.iloc[ii[valid]].copy()
-    assert isinstance(matches, pandas.DataFrame)
+    dx, dy = (gaia_pixels[ii] - pixels[valid]).astype(numpy.float32).T
+    match_sep = numpy.hypot(dx, dy) * PIXSCALE
 
-    matches.index = pandas.Index(numpy.arange(len(ii))[valid])
+    # Get the Gaia rows for the valid matches, with the row of the matching source.
+    matches = gaia_sources[ii].with_columns(
+        polars.Series("ra_epoch", ra_epoch[ii], dtype=polars.Float32),
+        polars.Series("dec_epoch", dec_epoch[ii], dtype=polars.Float32),
+        polars.Series("match_sep", match_sep, dtype=polars.Float32),
+        polars.Series("row", numpy.flatnonzero(valid), dtype=polars.UInt32),
+    )
 
-    dx = (matches.xpix - sources.x).astype(numpy.float32)
-    dy = (matches.ypix - sources.y).astype(numpy.float32)
-    match_sep = cast(pandas.Series, numpy.hypot(dx, dy) * PIXSCALE)
-    matches.loc[:, "match_sep"] = match_sep.loc[matches.index]
+    # Replace the columns in sources, keeping the order.
+    matched = (
+        sources.drop(matches.columns, strict=False)
+        .with_row_index("row")
+        .join(matches, on="row", how="left", maintain_order="left")
+        .drop("row")
+    )
+    columns = list(dict.fromkeys([*sources.columns, *matched.columns]))
 
-    matches = matches.drop(columns=["xpix", "ypix"])
-
-    if concat:
-        sources.loc[:, matches.columns] = matches
-        return sources, int(valid.sum())
-
-    return matches, int(valid.sum())
+    return matched.select(columns), len(ii)
 
 
-def wcs_from_gaia(sources: pandas.DataFrame, xy_cols: list[str] | None = None) -> WCS:
+def wcs_from_gaia(sources: polars.DataFrame, xy_cols: list[str] | None = None) -> WCS:
     """Creates a WCS from Gaia-matched sources."""
 
     # Get useful columns. Drop NaNs.
     if xy_cols is None:
         xy_cols = ["x", "y"]
-    matched_sources = sources.loc[:, ["ra_epoch", "dec_epoch", *xy_cols]]
-    matched_sources.dropna(inplace=True)
+    matched_sources = sources.select(
+        "ra_epoch",
+        "dec_epoch",
+        polars.col(*xy_cols).cast(polars.Float64),
+    )
+    matched_sources = nan_to_null(matched_sources).drop_nulls()
 
     if len(matched_sources) < 5:
         raise RuntimeError("Insufficient number of Gaia matches.")
 
     skycoords = SkyCoord(
-        ra=matched_sources.ra_epoch,
-        dec=matched_sources.dec_epoch,
+        ra=matched_sources["ra_epoch"].to_numpy(),
+        dec=matched_sources["dec_epoch"].to_numpy(),
         unit="deg",
         frame="icrs",
     )
 
     return fit_wcs_from_points(
-        (matched_sources[xy_cols[0]], matched_sources[xy_cols[1]]),
+        tuple(matched_sources[column].to_numpy() for column in xy_cols),
         skycoords,
     )

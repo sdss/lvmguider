@@ -9,19 +9,21 @@
 from __future__ import annotations
 
 import multiprocessing
+import multiprocessing.pool
 import os
 import os.path
 import pathlib
 import re
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from functools import partial
 from threading import Lock
 
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 import numpy
-import pandas
+import polars
 from astropy.io import fits
 from astropy.stats import sigma_clip
 from astropy.time import Time
@@ -42,7 +44,11 @@ from lvmguider.dataclasses import (
     GlobalSolution,
     GuiderSolution,
 )
-from lvmguider.extraction import extract_marginal, extract_sources
+from lvmguider.extraction import (
+    add_camera_columns,
+    extract_marginal,
+    extract_sources,
+)
 from lvmguider.plotting import plot_qa
 from lvmguider.tools import (
     angle_difference,
@@ -56,10 +62,11 @@ from lvmguider.tools import (
     header_from_model,
     nan_or_none,
     polyfit_with_sigclip,
+    read_sources,
     sort_files_by_camera,
+    to_valid_array,
 )
 from lvmguider.transformations import (
-    ag_to_full_frame,
     get_crota2,
     match_with_gaia,
     solve_camera_with_astrometrynet,
@@ -78,6 +85,90 @@ MULTIPROCESS_MODE_TYPE = Literal["frames", "cameras", "telescopes"]
 MULTIPROCESS_NCORES: dict[str, int] = {"frames": 4, "cameras": 2, "telescopes": 4}
 
 TELESCOPES: list[str] = ["sci", "spec", "skye", "skyw"]
+
+
+def create_pool(n_cores: int) -> multiprocessing.pool.Pool:
+    """Creates a pool of processes.
+
+    The processes are always spawned. Data frames cannot be used in a process created
+    with a fork, which is the default in Linux before Python 3.14, since ``polars``
+    may wait forever for threads that only exist in the parent.
+
+    """
+
+    context = multiprocessing.get_context("spawn")
+    return context.Pool(n_cores, _start_process, (log.log_filename,))
+
+
+def _start_process(log_filename: str | None):
+    """Logs to the same file as the parent process, which is not inherited."""
+
+    if log_filename is not None:
+        log.start_file_logger(log_filename, rotating=False)
+
+
+def median_or_nan(column: polars.Series) -> float:
+    """Returns the median of a column, or NaN if it does not have any values."""
+
+    data = to_valid_array(column)
+    return float(numpy.median(data)) if len(data) > 0 else numpy.nan
+
+
+def get_bench_temperature(column: polars.Series) -> float:
+    """Returns the mean of a temperature, or NaN if it is not valid."""
+
+    data = to_valid_array(column)
+    temperature = float(numpy.mean(data)) if len(data) > 0 else numpy.nan
+
+    return temperature if temperature >= -100 else numpy.nan
+
+
+@dataclass
+class PADrift:
+    """The change of the position angle during an exposure."""
+
+    coeffs: tuple[float, float] = (numpy.nan, numpy.nan)
+    min: float = numpy.nan
+    max: float = numpy.nan
+    drift: float = numpy.nan
+    warning: bool = True
+
+
+def get_pa_drift(data: polars.DataFrame, telescope: str) -> PADrift:
+    """Determines the PA drift due to k-mirror tracking."""
+
+    frame_pa = data.select("frameno", "pa").drop_nulls()
+    frameno, pa = (frame_pa[column].to_numpy() for column in frame_pa.columns)
+
+    if telescope == "spec":
+        if len(pa) == 0:
+            return PADrift(warning=False)
+
+        drift = float(numpy.abs(pa.min() - pa.max()))
+        return PADrift(
+            min=float(pa.min()),
+            max=float(pa.max()),
+            drift=drift,
+            warning=False,
+        )
+
+    if len(pa) < 2:
+        return PADrift()
+
+    coeffs = polyfit_with_sigclip(frameno.astype("f4"), pa, sigma=3, deg=1)
+
+    pa_vals = numpy.polyval(coeffs, frameno)
+    pa_min = numpy.round(pa_vals.min(), 4)
+    pa_max = numpy.round(pa_vals.max(), 4)
+    drift = numpy.round(numpy.abs(pa_min - pa_max), 4)
+
+    return PADrift(
+        coeffs=tuple(coeffs),
+        min=pa_min,
+        max=pa_max,
+        drift=drift,
+        warning=bool(drift > config["coadds"]["warnings"]["pa_drift"]),
+    )
 
 
 def process_all_spec_frames(
@@ -277,7 +368,7 @@ def coadd_from_spec_frame(
         **kwargs,
     )
     if multiprocess_mode == "telescopes":
-        with multiprocessing.Pool(MULTIPROCESS_NCORES["telescopes"]) as pool:
+        with create_pool(MULTIPROCESS_NCORES["telescopes"]) as pool:
             paths += pool.map(coadd_telescope_p, telescopes)
     else:
         for telescope in telescopes:
@@ -346,7 +437,7 @@ def create_global_coadd(
 
     multiprocess_mode = coadd_camera_kwargs.get("multiprocess_mode", None)
     if multiprocess_mode == "cameras":
-        with multiprocessing.Pool(MULTIPROCESS_NCORES["cameras"]) as pool:
+        with create_pool(MULTIPROCESS_NCORES["cameras"]) as pool:
             coadd_solutions = list(pool.map(coadd_camera_partial, camera_files))
     else:
         coadd_solutions = list(map(coadd_camera_partial, camera_files))
@@ -356,7 +447,7 @@ def create_global_coadd(
 
     get_guider_solutions_p = partial(get_guider_solutions, root, telescope)
     if multiprocess_mode == "cameras":
-        with multiprocessing.Pool(MULTIPROCESS_NCORES["cameras"]) as pool:
+        with create_pool(MULTIPROCESS_NCORES["cameras"]) as pool:
             guider_solutions = list(pool.map(get_guider_solutions_p, list(frame_nos)))
     else:
         guider_solutions = map(get_guider_solutions_p, list(frame_nos))
@@ -370,7 +461,7 @@ def create_global_coadd(
     # Fit a new WCS from the individual co-added solutions using the full frame.
     sources = gs.sources
     if telescope != "spec":
-        if len(sources.ra.dropna()) > 5:
+        if sources["ra"].count() > 5:
             gs.wcs = wcs_from_gaia(sources, xy_cols=["x_ff", "z_ff"])
         else:
             log.warning("Unable to fit global WCS. Not enough matched sources.")
@@ -426,25 +517,19 @@ def create_global_coadd(
         hdul.writeto(str(path), overwrite=True)
 
         # Write sources to file.
-        if gs.sources is not None:
-            sources_path = path.with_name(path.stem + "_sources.parquet")
-            log.debug(f"Writing co-added sources to {sources_path!s}")
-            gs.sources.reset_index(drop=True, inplace=True)
-            gs.sources.to_parquet(sources_path)
+        sources_path = path.with_name(path.stem + "_sources.parquet")
+        log.debug(f"Writing co-added sources to {sources_path!s}")
+        sources.write_parquet(sources_path)
 
         # Write guider data.
-        guider_data = gs.guider_data()
         guider_path = path.with_name(path.stem + "_guiderdata.parquet")
         log.debug(f"Writing guide data to {guider_path!s}")
-        guider_data.reset_index(drop=True, inplace=True)
-        guider_data.to_parquet(guider_path)
+        gs.guider_data().write_parquet(guider_path)
 
         # Write frame data.
-        frame_data = gs.frame_data()
         frames_path = path.with_name(path.stem + "_frames.parquet")
         log.debug(f"Writing frame data to {frames_path!s}")
-        frame_data.reset_index(drop=True, inplace=True)
-        frame_data.to_parquet(frames_path)
+        gs.frame_data().write_parquet(frames_path)
 
         if generate_qa:
             log.info(f"Generating QA plots for {path.absolute()!s}")
@@ -476,28 +561,28 @@ def create_summary_file(
     Returns
     -------
     data
-        A data frame with the concatenated data.
+        A data frame with the concatenated data, sorted by telescope and frame number.
 
     """
 
-    dfs: list[pandas.DataFrame] = []
+    dfs: list[polars.DataFrame] = []
     for ii, file in enumerate(files):
-        df = pandas.read_parquet(file, dtype_backend="pyarrow")
+        df = polars.read_parquet(pathlib.Path(file))
 
         if spec_framenos is not None and len(spec_framenos) > 0:
-            df["spec_frameno"] = spec_framenos[ii]
-            df["spec_frameno"] = df["spec_frameno"].astype("Int32")
+            spec_frameno = polars.lit(spec_framenos[ii], dtype=polars.Int32)
+            df = df.with_columns(spec_frameno=spec_frameno)
 
         dfs.append(df)
 
-    df_concat = pandas.concat(dfs)
-    df_concat.sort_values(["telescope", "frameno"])
+    # Allow different columns, for files created with other versions.
+    df_concat = polars.concat(dfs, how="diagonal_relaxed")
+    df_concat = df_concat.sort("telescope", "frameno", maintain_order=True)
 
     outpath = pathlib.Path(outpath)
     outpath.parent.mkdir(parents=True, exist_ok=True)
 
-    df_concat.reset_index(drop=True, inplace=True)
-    df_concat.to_parquet(str(outpath))
+    df_concat.write_parquet(outpath)
 
     return df_concat
 
@@ -600,7 +685,7 @@ def coadd_camera(
     )
 
     if multiprocess_mode == "frames":
-        with multiprocessing.Pool(MULTIPROCESS_NCORES["frames"]) as pool:
+        with create_pool(MULTIPROCESS_NCORES["frames"]) as pool:
             _frames = list(pool.map(create_framedata_partial, paths))
     else:
         _frames = list(map(create_framedata_partial, paths))
@@ -696,18 +781,14 @@ def coadd_camera(
         hdul.writeto(str(path), overwrite=True)
 
         # Write sources to file.
-        if coadd_solution.sources is not None:
-            sources_path = path.with_name(path.stem + "_sources.parquet")
-            log.debug(f"Writing co-added sources to {sources_path!s}")
-            coadd_solution.sources.reset_index(drop=True, inplace=True)
-            coadd_solution.sources.to_parquet(sources_path)
+        sources_path = path.with_name(path.stem + "_sources.parquet")
+        log.debug(f"Writing co-added sources to {sources_path!s}")
+        coadd_solution.sources.write_parquet(sources_path)
 
         # Write frame data.
-        frame_data = coadd_solution.frame_data()
         frames_path = path.with_name(path.stem + "_frames.parquet")
         log.debug(f"Writing frame data to {frames_path!s}")
-        frame_data.reset_index(drop=True, inplace=True)
-        frame_data.to_parquet(frames_path)
+        coadd_solution.frame_data().write_parquet(frames_path)
 
     return coadd_solution
 
@@ -786,7 +867,7 @@ def create_framedata(
             log.error(f"{log_h} failed creating CameraSolution ({err})")
             return None
 
-        if solution.sources is None:
+        if len(solution.sources) == 0:
             log.warning(f"{log_h} no sources found.")
 
     # Add information as a FrameData.
@@ -836,20 +917,13 @@ def process_camera_coadd(
         max_detections=50,
         sextractor_quick_options={"minarea": 5},
     )
-    coadd_sources["telescope"] = frame.telescope
-    coadd_sources["camera"] = frame.camera
-
-    # Add global frame pixels.
-    xy = coadd_sources.loc[:, ["x", "y"]].to_numpy()
-    ff_locs, _ = ag_to_full_frame(f"{frame.telescope}-{frame.camera[0]}", xy)
-    coadd_sources.loc[:, ["x_ff", "z_ff"]] = ff_locs
+    coadd_sources = add_camera_columns(coadd_sources, frame.telescope, frame.camera)
 
     # Match with Gaia sources.
     coadd_sources, n_matches = match_with_gaia(
         frame.solution.wcs,
         coadd_sources,
         max_separation=3,
-        concat=True,
         db_connection_params=db_connection_params,
     )
 
@@ -861,7 +935,7 @@ def process_camera_coadd(
         wcs = wcs_from_gaia(coadd_sources)
 
     zp = estimate_zeropoint(data, coadd_sources)
-    coadd_sources.update(zp)
+    coadd_sources = coadd_sources.with_columns(*zp)
 
     return CoAdd_CameraSolution(
         frameno=-1,
@@ -890,99 +964,47 @@ def get_guider_solutions(root: pathlib.Path, telescope: str, frameno: int):
             log.warning(f"{log_h} failed retrieving guider solution: {err}")
             return None
 
-    guider_data = fits.getheader(path, "GUIDERDATA")
-
-    solution = GuiderSolution.open(path)
-    solution.guide_mode = guider_data["GUIDMODE"]
-    solution.ra_field = guider_data["RAFIELD"]
-    solution.dec_field = guider_data["DECFIELD"]
-    solution.pa_field = guider_data.get("PAFIELD", numpy.nan)
-
-    return solution
+    return GuiderSolution.open(path)
 
 
 def create_coadd_header(solution: CoAdd_CameraSolution):
     """Creates the header object for a co-added frame."""
 
-    assert solution.frames is not None
-    assert solution.sources is not None
-
     telescope = solution.telescope
 
     frame_data = solution.frame_data()
-    stacked = frame_data.loc[frame_data.stacked == 1, :]
+    stacked = frame_data.filter("stacked")
 
     if len(frame_data) == 0 or len(stacked) == 0:
         raise ValueError("No stacked data found.")
 
-    frame0 = frame_data.iloc[0].frameno
-    framen = frame_data.iloc[-1].frameno
-    stack0 = stacked.iloc[0].frameno
-    stackn = stacked.iloc[-1].frameno
+    frame0, framen = frame_data["frameno"][0], frame_data["frameno"][-1]
+    stack0, stackn = stacked["frameno"][0], stacked["frameno"][-1]
 
-    isot = frame_data.iloc[0].date_obs
+    isot = frame_data["date_obs"][0]
     sjd = get_sjd("LCO", Time(isot, format="isot").to_datetime())
 
     # Gets the range of FWHM in the sequence
-    fwhm0: float | None = None
-    fwhmn: float | None = None
-    fwhm_median: float | None = None
-    fwhm_medians = stacked.fwhm.dropna()
-    if len(fwhm_medians) > 0:
-        fwhm0 = fwhm_medians.iloc[0]
-        fwhmn = fwhm_medians.iloc[-1]
-        fwhm_median = float(numpy.median(fwhm_medians))
+    fwhms = stacked["fwhm"].drop_nulls()
+    fwhm0, fwhmn = (fwhms[0], fwhms[-1]) if len(fwhms) > 0 else (None, None)
 
     # Gets the FWHM of the sources extracted from the stacked image.
     cofwhm = solution.fwhm
-    cofwhmst = solution.sources.loc[solution.sources.valid == 1].fwhm.dropna().std()
+    valid = solution.sources.filter(polars.col("valid") == 1)
+    cofwhmst = cast(float | None, valid["fwhm"].std())
 
-    # Determine the PA drift due to k-mirror tracking.
-    frame_pa = stacked.loc[:, ["frameno", "pa"]].dropna()
-    pa_min: float = numpy.nan
-    pa_max: float = numpy.nan
-    pa_drift: float = numpy.nan
-
-    pa_coeffs = numpy.array([numpy.nan, numpy.nan])
-    drift_warn: bool = True
-
-    if telescope == "spec":
-        pa_min = frame_pa.pa.min()
-        pa_max = frame_pa.pa.max()
-        pa_drift = numpy.abs(pa_min - pa_max)
-        drift_warn = False
-
-    elif len(frame_pa) >= 2:
-        pa_coeffs = polyfit_with_sigclip(
-            frame_pa.frameno.to_numpy(numpy.float32),
-            frame_pa.pa.to_numpy(numpy.float32),
-            sigma=3,
-            deg=1,
-        )
-
-        pa_vals = numpy.polyval(pa_coeffs, frame_pa.frameno)
-        pa_min = numpy.round(pa_vals.min(), 4)
-        pa_max = numpy.round(pa_vals.max(), 4)
-        pa_drift = numpy.round(numpy.abs(pa_min - pa_max), 4)
-
-        drift_warn = pa_drift > config["coadds"]["warnings"]["pa_drift"]
+    pa_drift = get_pa_drift(stacked, telescope)
 
     wcs_header = solution.wcs.to_header() if solution.wcs is not None else []
 
-    # Bench temperatures.
-    bentempo = stacked.bentempo.dropna().mean()
-    bentempi = stacked.bentempi.dropna().mean()
-
-    if bentempo < -100:
-        bentempo = numpy.nan
-    if bentempi < -100:
-        bentempi = numpy.nan
+    bentempo = get_bench_temperature(stacked["bentempo"])
+    bentempi = get_bench_temperature(stacked["bentempi"])
 
     header = header_from_model("CAMERA_COADD")
 
     # Basic info
-    header["TELESCOP"] = frame_data.iloc[0].telescope
-    header["CAMNAME"] = frame_data.iloc[0].camera
+    header["TELESCOP"] = telescope
+    header["CAMNAME"] = solution.camera
     header["MJD"] = sjd
     header.insert("TELESCOP", ("", "/*** BASIC DATA ***/"))
     header["GUIDERV"] = __version__
@@ -999,23 +1021,23 @@ def create_coadd_header(solution: CoAdd_CameraSolution):
     header["SIGCLIP"] = solution.sigmaclip
     header["SIGMA"] = solution.sigmaclip_sigma
 
-    header["OBSTIME0"] = frame_data.iloc[0].date_obs
-    header["OBSTIMEN"] = frame_data.iloc[-1].date_obs
+    header["OBSTIME0"] = frame_data["date_obs"][0]
+    header["OBSTIMEN"] = frame_data["date_obs"][-1]
     header["AIRMASS"] = nan_or_none(solution.airmass(), 3)
     header["FWHM0"] = nan_or_none(fwhm0, 3)
     header["FWHMN"] = nan_or_none(fwhmn, 3)
-    header["FWHMMED"] = nan_or_none(fwhm_median, 3)
+    header["FWHMMED"] = nan_or_none(median_or_nan(fwhms), 3)
 
     if telescope != "spec":
         header["COFWHM"] = nan_or_none(cofwhm, 3)
         header["COFWHMST"] = nan_or_none(cofwhmst, 3)
 
-        header["PACOEFFA"] = nan_or_none(pa_coeffs[0])
-        header["PACOEFFB"] = nan_or_none(pa_coeffs[1])
+        header["PACOEFFA"] = nan_or_none(pa_drift.coeffs[0])
+        header["PACOEFFB"] = nan_or_none(pa_drift.coeffs[1])
 
-    header["PAMIN"] = nan_or_none(pa_min, 4)
-    header["PAMAX"] = nan_or_none(pa_max, 4)
-    header["PADRIFT"] = nan_or_none(pa_drift, 4)
+    header["PAMIN"] = nan_or_none(pa_drift.min, 4)
+    header["PAMAX"] = nan_or_none(pa_drift.max, 4)
+    header["PADRIFT"] = nan_or_none(pa_drift.drift, 4)
 
     header["ZEROPT"] = nan_or_none(solution.zero_point, 3)
 
@@ -1026,7 +1048,7 @@ def create_coadd_header(solution: CoAdd_CameraSolution):
     header.insert("FRAME0", ("", "/*** CO-ADDED PARAMETERS ***/"))
 
     # Warnings
-    header["WARNPADR"] = drift_warn
+    header["WARNPADR"] = pa_drift.warning
     header["WARNTRAN"] = solution.transp_warning()
     header["WARNMATC"] = not solution.matched if telescope != "spec" else False
     header["WARNFWHM"] = solution.fwhm_warning()
@@ -1048,8 +1070,6 @@ def create_global_header(solution: GlobalSolution):
 
     """
 
-    assert solution.sources is not None
-
     telescope = solution.telescope
 
     frame_data = solution.frame_data()
@@ -1058,69 +1078,29 @@ def create_global_header(solution: GlobalSolution):
     if len(frame_data) == 0 or len(guider_data) == 0:
         raise RuntimeError("No frame or guider data to combine.")
 
-    guiding = guider_data.loc[guider_data.guide_mode == "guide"]
+    guiding = guider_data.filter(polars.col("guide_mode") == "guide")
 
-    frame0 = frame_data.frameno.min()
-    framen = frame_data.frameno.max()
+    # The data is sorted by frame number.
+    frame0, framen = frame_data["frameno"][0], frame_data["frameno"][-1]
 
-    isot = frame_data.iloc[0].date_obs
+    isot = frame_data["date_obs"][0]
     sjd = get_sjd("LCO", Time(isot, format="isot").to_datetime())
 
     # Gets the range of FWHM in the sequence
-    fwhm0: float | None = None
-    fwhmn: float | None = None
-    fwhm_median: float | None = None
-    fwhm_medians = guiding.fwhm.dropna()
-    if len(fwhm_medians) > 0:
-        fwhm0 = fwhm_medians.iloc[0]
-        fwhmn = fwhm_medians.iloc[-1]
-        fwhm_median = float(numpy.median(fwhm_medians))
+    fwhms = guiding["fwhm"].drop_nulls()
+    fwhm0, fwhmn = (fwhms[0], fwhms[-1]) if len(fwhms) > 0 else (None, None)
 
-    # Determine the PA drift due to k-mirror tracking.
-    frame_pa = guiding.loc[:, ["frameno", "pa"]].dropna()
-    pa_min: float = numpy.nan
-    pa_max: float = numpy.nan
-    pa_drift: float = numpy.nan
+    pa_drift = get_pa_drift(guiding, telescope)
 
-    pa_coeffs = numpy.array([numpy.nan, numpy.nan])
-    drift_warn: bool = True
-
-    if telescope == "spec":
-        pa_min = frame_pa.pa.min()
-        pa_max = frame_pa.pa.max()
-        pa_drift = numpy.abs(pa_min - pa_max)
-        drift_warn = False
-
-    elif len(frame_pa) >= 2:
-        pa_coeffs = polyfit_with_sigclip(
-            frame_pa.frameno.to_numpy(numpy.float32),
-            frame_pa.pa.to_numpy(numpy.float32),
-            sigma=3,
-            deg=1,
-        )
-
-        pa_vals = numpy.polyval(pa_coeffs, frame_pa.frameno)
-        pa_min = numpy.round(pa_vals.min(), 4)
-        pa_max = numpy.round(pa_vals.max(), 4)
-        pa_drift = numpy.round(numpy.abs(pa_min - pa_max), 4)
-
-        drift_warn = pa_drift > config["coadds"]["warnings"]["pa_drift"]
-
-    # Bench temperatures.
-    bentempo = frame_data.bentempo.dropna().mean()
-    bentempi = frame_data.bentempi.dropna().mean()
-
-    if bentempo < -100:
-        bentempo = numpy.nan
-    if bentempi < -100:
-        bentempi = numpy.nan
+    bentempo = get_bench_temperature(frame_data["bentempo"])
+    bentempi = get_bench_temperature(frame_data["bentempi"])
 
     wcs_header = []
     pa_warn: bool = False
     if solution.wcs is not None:
         wcs_header = solution.wcs.to_header()
 
-        pa_field = guider_data.pa_field.iloc[0]
+        pa_field = guider_data["pa_field"][0]
         pa = solution.pa
         pa_warn_threshold = config["coadds"]["warnings"]["pa_error"]
 
@@ -1130,7 +1110,7 @@ def create_global_header(solution: GlobalSolution):
     header = header_from_model("GLOBAL_COADD")
 
     # Basic info
-    header["TELESCOP"] = frame_data.iloc[0].telescope
+    header["TELESCOP"] = telescope
     header["MJD"] = sjd
     header.insert("TELESCOP", ("", "/*** BASIC DATA ***/"))
     header["GUIDERV"] = __version__
@@ -1140,22 +1120,22 @@ def create_global_header(solution: GlobalSolution):
     header["FRAMEN"] = framen
     header["NFRAMES"] = framen - frame0 + 1
 
-    header["OBSTIME0"] = frame_data.iloc[0].date_obs
-    header["OBSTIMEN"] = frame_data.iloc[-1].date_obs
+    header["OBSTIME0"] = frame_data["date_obs"][0]
+    header["OBSTIMEN"] = frame_data["date_obs"][-1]
 
     header["AIRMASS"] = nan_or_none(solution.airmass(), 3)
 
     header["FWHM0"] = nan_or_none(fwhm0, 3)
     header["FWHMN"] = nan_or_none(fwhmn, 3)
-    header["FWHMMED"] = nan_or_none(fwhm_median, 3)
+    header["FWHMMED"] = nan_or_none(median_or_nan(fwhms), 3)
 
     if telescope != "spec":
-        header["PACOEFFA"] = nan_or_none(pa_coeffs[0])
-        header["PACOEFFB"] = nan_or_none(pa_coeffs[1])
+        header["PACOEFFA"] = nan_or_none(pa_drift.coeffs[0])
+        header["PACOEFFB"] = nan_or_none(pa_drift.coeffs[1])
 
-    header["PAMIN"] = nan_or_none(pa_min, 4)
-    header["PAMAX"] = nan_or_none(pa_max, 4)
-    header["PADRIFT"] = nan_or_none(pa_drift, 4)
+    header["PAMIN"] = nan_or_none(pa_drift.min, 4)
+    header["PAMAX"] = nan_or_none(pa_drift.max, 4)
+    header["PADRIFT"] = nan_or_none(pa_drift.drift, 4)
 
     header["ZEROPT"] = nan_or_none(solution.zero_point, 3)
 
@@ -1168,18 +1148,18 @@ def create_global_header(solution: GlobalSolution):
 
     # Pointing
     if telescope != "spec":
-        header["XFFPIX"] = guider_data.x_ff_pixel.iloc[0]
-        header["ZFFPIX"] = guider_data.z_ff_pixel.iloc[0]
-        header["RAFIELD"] = nan_or_none(guider_data.ra_field.iloc[0], 6)
-        header["DECFIELD"] = nan_or_none(guider_data.dec_field.iloc[0], 6)
-        header["PAFIELD"] = nan_or_none(guider_data.pa_field.iloc[0], 4)
+        header["XFFPIX"] = guider_data["x_ff_pixel"][0]
+        header["ZFFPIX"] = guider_data["z_ff_pixel"][0]
+        header["RAFIELD"] = nan_or_none(guider_data["ra_field"][0], 6)
+        header["DECFIELD"] = nan_or_none(guider_data["dec_field"][0], 6)
+        header["PAFIELD"] = nan_or_none(guider_data["pa_field"][0], 4)
         header["RAMEAS"] = nan_or_none(solution.pointing[0], 6)
         header["DECMEAS"] = nan_or_none(solution.pointing[1], 6)
         header["PAMEAS"] = nan_or_none(solution.pa, 4)
 
     # Warnings
     header["WARNPA"] = pa_warn
-    header["WARNPADR"] = drift_warn
+    header["WARNPADR"] = pa_drift.warning
     header["WARNTRAN"] = solution.transp_warning()
     header["WARNMATC"] = solution.wcs is None if telescope != "spec" else False
     header["WARNFWHM"] = solution.fwhm_warning()
@@ -1260,12 +1240,10 @@ def reprocess_agcam(file: AnyPath, overwrite: bool = False, db_connection_params
         sources, _ = match_with_gaia(
             solution.wcs,
             sources,
-            concat=True,
             db_connection_params=db_connection_params,
         )
 
-        zp = estimate_zeropoint(data_sub, sources)
-        sources.update(zp)
+        sources = sources.with_columns(*estimate_zeropoint(data_sub, sources))
 
     darkfile = proc.get("DARKFILE", None)
     if darkfile:
@@ -1279,7 +1257,7 @@ def reprocess_agcam(file: AnyPath, overwrite: bool = False, db_connection_params
     new_proc["GUIDERV"] = "0.99.0"
     new_proc["SOURCESF"] = sources_path.name
     new_proc["PA"] = nan_or_none(get_crota2(wcs), 4) if wcs else None
-    new_proc["ZEROPT"] = nan_or_none(sources.zp.dropna().median())
+    new_proc["ZEROPT"] = nan_or_none(median_or_nan(sources["zp"]))
     new_proc["WCSMODE"] = "none" if wcs is None else "astrometrynet"
     new_proc["ORIGFILE"] = (file.name, "Original file name")
     new_proc["REPROC"] = (True, "Has this file been reprocessed?")
@@ -1300,8 +1278,7 @@ def reprocess_agcam(file: AnyPath, overwrite: bool = False, db_connection_params
     hdul.writeto(str(reproc_path), overwrite=True)
     hdul.close()
 
-    sources.reset_index(drop=True, inplace=True)
-    sources.to_parquet(sources_path)
+    sources.write_parquet(sources_path)
 
     return reproc_path
 
@@ -1377,7 +1354,7 @@ def reprocess_legacy_guider_frame(
 
     # Get the sources. Try first the location of the new-style sources file.
     # Otherwise check if there's a reprocessed file.
-    sources: list[pandas.DataFrame] = []
+    sources: list[polars.DataFrame] = []
     n_solved: int = 0
     for key in ["FILE0", "FILE1"]:
         filex = proc.get(key, None)
@@ -1389,12 +1366,12 @@ def reprocess_legacy_guider_frame(
         found: bool = False
         if (root / filex).with_suffix(".parquet").exists():
             sources_file = (root / filex).with_suffix(".parquet")
-            sources.append(pandas.read_parquet(sources_file, dtype_backend="pyarrow"))
+            sources.append(read_sources(sources_file))
             found = True
 
         elif (root / "reprocessed" / filex).with_suffix(".parquet").exists():
             sources_file = (root / "reprocessed" / filex).with_suffix(".parquet")
-            sources.append(pandas.read_parquet(sources_file, dtype_backend="pyarrow"))
+            sources.append(read_sources(sources_file))
             found = True
 
         if found:
@@ -1414,8 +1391,8 @@ def reprocess_legacy_guider_frame(
 
     gdata_header["NCAMSOL"] = n_solved
 
-    sources_concat = pandas.concat(sources)
-    if len(sources_concat.ra.dropna()) > 5:
+    sources_concat = polars.concat(sources)
+    if sources_concat["ra"].count() > 5:
         wcs = wcs_from_gaia(sources_concat, xy_cols=["x_ff", "z_ff"])
     else:
         log.warning(f"Insufficient Gaia matches for {proc_file!s}. Cannot fit WCS.")
@@ -1425,7 +1402,7 @@ def reprocess_legacy_guider_frame(
         gdata_header.extend(wcs.to_header())
 
         gdata_header["PAMEAS"] = nan_or_none(get_crota2(wcs), 4)
-        gdata_header["ZEROPT"] = nan_or_none(sources_concat.zp.dropna().median(), 3)
+        gdata_header["ZEROPT"] = nan_or_none(median_or_nan(sources_concat["zp"]), 3)
         gdata_header["SOLVED"] = True
 
     hdul = fits.HDUList(
@@ -1436,8 +1413,7 @@ def reprocess_legacy_guider_frame(
     )
     hdul.writeto(str(guider_file), overwrite=True)
 
-    sources_concat.reset_index(drop=True, inplace=True)
-    sources_concat.to_parquet(guider_sources_file)
+    sources_concat.write_parquet(guider_sources_file)
 
     return guider_file
 
@@ -1630,16 +1606,14 @@ def coadd_to_database(
         "warnfwhm",
     ]
     try:
-        global_df = pandas.DataFrame()
-        for card in cards:
-            global_df[card] = [global_h[card]]
-        global_df["telescope"] = global_h["TELESCOP"]
+        row = {card: global_h[card] for card in cards}
+        row["telescope"] = global_h["TELESCOP"]
         if exposure_no:
-            global_df["exposure_no"] = exposure_no
+            row["exposure_no"] = exposure_no
 
         table_name = config["database"]["guider_coadd_table"]
         dataframe_to_database(
-            global_df,
+            polars.DataFrame([row]),
             table_name,
             delete_columns=delete_columns,
             **db_connection_params,
@@ -1652,14 +1626,11 @@ def coadd_to_database(
     if guider_frames_file.exists():
         log.debug("Loading guider frames to database.")
         try:
-            guider_frames = pandas.read_parquet(
-                guider_frames_file,
-                dtype_backend="pyarrow",
-            )
+            guider_frames = polars.read_parquet(guider_frames_file)
             if exposure_no:
-                guider_frames["exposure_no"] = exposure_no
+                guider_frames = guider_frames.with_columns(exposure_no=exposure_no)
             if len(guider_frames) > 0:
-                guider_frames["mjd"] = sjd
+                guider_frames = guider_frames.with_columns(mjd=sjd)
                 table_name = config["database"]["guider_frame_table"]
                 dataframe_to_database(
                     guider_frames,

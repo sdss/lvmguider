@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import matplotlib.pyplot as plt
 import numpy
-import pandas
+import polars
 import pytest
 from astropy.io import fits
 from watchdog.events import FileCreatedEvent, FileModifiedEvent, FileMovedEvent
@@ -152,41 +152,34 @@ def test_spec_header(coadded):
 
 
 def test_tables(coadded):
-    frames = pandas.read_parquet(coadded[0] / f"{COADD}_frames.parquet")
-    assert frames.frameno.tolist() == numpy.repeat(range(1, 7), 2).tolist()
-    assert frames.camera.tolist() == ["east", "west"] * 6
-    assert frames.stacked.tolist() == [False] * 4 + [True] * 8
+    frames = polars.read_parquet(coadded[0] / f"{COADD}_frames.parquet")
+    assert frames["frameno"].to_list() == numpy.repeat(range(1, 7), 2).tolist()
+    assert frames["camera"].to_list() == ["east", "west"] * 6
+    assert frames["stacked"].to_list() == [False] * 4 + [True] * 8
 
-    guider = pandas.read_parquet(coadded[0] / f"{COADD}_guiderdata.parquet")
-    assert guider.frameno.tolist() == [1, 2, 3, 4, 5, 6]
-    assert guider.solved.all() and guider.applied.all()
-    assert guider.ra_off[0] == pytest.approx(-10, abs=0.05)
-    assert guider.dec_off[0] == pytest.approx(-5, abs=0.05)
+    guider = polars.read_parquet(coadded[0] / f"{COADD}_guiderdata.parquet")
+    assert guider["frameno"].to_list() == [1, 2, 3, 4, 5, 6]
+    assert guider["solved"].all() and guider["applied"].all()
+    assert guider["ra_off"][0] == pytest.approx(-10, abs=0.05)
+    assert guider["dec_off"][0] == pytest.approx(-5, abs=0.05)
 
-    sources = pandas.read_parquet(coadded[0] / f"{COADD}_sources.parquet")
-    assert set(sources.camera) == {"east", "west"}
-    assert sources.source_id.notna().mean() > 0.9
-
-
-@bug("the index is reset in a copy of the table, so it is repeated for each camera")
-def test_sources_index(coadded):
-    sources = pandas.read_parquet(coadded[0] / f"{COADD}_sources.parquet")
-
-    assert sources.index.is_unique
+    sources = polars.read_parquet(coadded[0] / f"{COADD}_sources.parquet")
+    assert set(sources["camera"]) == {"east", "west"}
+    assert sources["source_id"].count() / len(sources) > 0.9
 
 
 def test_database(coadded):
     _, database = coadded
 
     coadds = database.table("lvmopsdb.guider_coadd")
-    assert coadds.telescope.tolist() == ["sci", "spec"]
-    assert set(coadds.exposure_no) == {12345}
-    assert coadds.framen.tolist() == [6, 6]
+    assert coadds["telescope"].to_list() == ["sci", "spec"]
+    assert set(coadds["exposure_no"]) == {12345}
+    assert coadds["framen"].to_list() == [6, 6]
 
     frames = database.table("lvmopsdb.guider_frame")
-    assert frames.telescope.tolist() == ["sci"] * 6 + ["spec"] * 6
-    assert set(frames.exposure_no) == {12345}
-    assert (frames.solve_time >= 0).all()  # Not null.
+    assert frames["telescope"].to_list() == ["sci"] * 6 + ["spec"] * 6
+    assert set(frames["exposure_no"]) == {12345}
+    assert frames["solve_time"].null_count() == 0
 
 
 def test_plots(coadded):
@@ -213,7 +206,7 @@ def test_coadd_camera_sigmaclip(agcam: pathlib.Path, exposure_database):
     head = fits.getheader(path, "COADD")
     assert (head["SIGCLIP"], head["SIGMA"]) == (True, 3)
     assert path.with_name(f"{path.stem}_sources.parquet").exists()
-    assert len(pandas.read_parquet(path.with_name(f"{path.stem}_frames.parquet"))) == 6
+    assert len(polars.read_parquet(path.with_name(f"{path.stem}_frames.parquet"))) == 6
 
 
 @bug("NSTACKED is the range of frame numbers, not how many were combined")
@@ -228,7 +221,7 @@ def test_number_of_stacked_frames(agcam: pathlib.Path, exposure_database):
 
 def test_pa_drift(camera: CoAdd_CameraSolution, monkeypatch: pytest.MonkeyPatch):
     frames = camera.frame_data()
-    frames["pa"] = 90 + 0.01 * frames.frameno
+    frames = frames.with_columns(pa=90 + 0.01 * polars.col("frameno"))
     monkeypatch.setattr(camera, "frame_data", lambda: frames)
 
     head = coadd.create_coadd_header(camera)
@@ -242,7 +235,7 @@ def test_pa_drift(camera: CoAdd_CameraSolution, monkeypatch: pytest.MonkeyPatch)
 @bug("the drift is wrong if the PA crosses 360 degrees")
 def test_pa_drift_wrap(camera: CoAdd_CameraSolution, monkeypatch: pytest.MonkeyPatch):
     frames = camera.frame_data()
-    frames["pa"] = (359.96 + 0.01 * frames.frameno.to_numpy(float)) % 360
+    frames = frames.with_columns(pa=(359.96 + 0.01 * polars.col("frameno")) % 360)
     monkeypatch.setattr(camera, "frame_data", lambda: frames)
 
     head = coadd.create_coadd_header(camera)
@@ -251,8 +244,7 @@ def test_pa_drift_wrap(camera: CoAdd_CameraSolution, monkeypatch: pytest.MonkeyP
 
 def test_bad_temperature(camera: CoAdd_CameraSolution, monkeypatch):
     frames = camera.frame_data()
-    frames["bentempo"] = -999.0
-    frames["bentempi"] = -999.0
+    frames = frames.with_columns(bentempo=-999.0, bentempi=-999.0)
     monkeypatch.setattr(camera, "frame_data", lambda: frames)
 
     head = coadd.create_coadd_header(camera)
@@ -315,13 +307,43 @@ def test_multiprocess(
     exposure: pathlib.Path, exposure_database, monkeypatch, mode: Any
 ):
     # Use threads. The simulation is not available in other processes.
-    monkeypatch.setattr(coadd.multiprocessing, "Pool", ThreadPool)
+    monkeypatch.setattr(coadd, "create_pool", ThreadPool)
 
     paths = coadd.coadd_from_spec_frame(
         exposure, telescopes=["spec"], multiprocess_mode=mode, generate_qa=False
     )
 
     assert [path.name for path in paths] == ["lvm.spec.coadd_s00012345.fits"]
+
+
+def _use_pool(value: int) -> int:
+    """Uses a data frame and the log in a different process."""
+
+    data = polars.DataFrame({"key": [0, 1] * 1000, "value": value})
+    coadd.log.info(f"Value {value}")
+
+    return data.group_by("key").agg(polars.sum("value"))["value"][0]
+
+
+def test_create_pool(tmp_path: pathlib.Path):
+    """Data frames can be used in the processes, which log to the same file."""
+
+    _use_pool(0)  # Starts the polars threads, which do not exist after a fork.
+
+    log_file = tmp_path / "coadds.log"
+    coadd.log.start_file_logger(str(log_file), rotating=False)
+    handler = coadd.log.fh
+    assert handler is not None
+
+    try:
+        with coadd.create_pool(2) as pool:
+            assert pool.map_async(_use_pool, [1, 2, 3]).get(60) == [1000, 2000, 3000]
+    finally:
+        coadd.log.removeHandler(handler)
+        coadd.log.log_filename = coadd.log.fh = None
+
+    text = log_file.read_text()
+    assert all(f"Value {value}" in text for value in [1, 2, 3])
 
 
 def test_process_all(exposure: pathlib.Path, agcam: pathlib.Path, exposure_database):
@@ -334,9 +356,9 @@ def test_process_all(exposure: pathlib.Path, agcam: pathlib.Path, exposure_datab
 
     for table, n_rows in [("guiderdata", 6), ("frames", 6)]:
         name = f"lvm.guider.mjd_{SJD}_{table}.parquet"
-        summary = pandas.read_parquet(agcam / "coadds" / name)
+        summary = polars.read_parquet(agcam / "coadds" / name)
         assert len(summary) == n_rows
-        assert set(summary.spec_frameno) == {12345}
+        assert set(summary["spec_frameno"]) == {12345}
 
 
 def test_process_all_empty(tmp_path: pathlib.Path):
@@ -351,9 +373,8 @@ def write_table(
     file = path / f"lvm.{telescope}.coadd_s{exposure_no:08d}.fits"
     file.touch()
     for table in ["guiderdata", "frames"]:
-        pandas.DataFrame({"telescope": telescope, "frameno": frameno}).to_parquet(
-            file.with_name(f"{file.stem}_{table}.parquet")
-        )
+        data = polars.DataFrame({"telescope": telescope, "frameno": frameno})
+        data.write_parquet(file.with_name(f"{file.stem}_{table}.parquet"))
 
     return file
 
@@ -374,8 +395,8 @@ def test_process_all_missing_table(tmp_path: pathlib.Path, monkeypatch):
     monkeypatch.setattr(coadd, "coadd_from_spec_frame", coadd_file)
     coadd.process_all_spec_frames(tmp_path)
 
-    summary = pandas.read_parquet(tmp_path / f"lvm.guider.mjd_{SJD}_guiderdata.parquet")
-    assert summary.spec_frameno.tolist() == [2]
+    summary = polars.read_parquet(tmp_path / f"lvm.guider.mjd_{SJD}_guiderdata.parquet")
+    assert summary["spec_frameno"].to_list() == [2]
 
 
 def summarise(tmp_path: pathlib.Path, exposures: dict[int, list[int]]):
@@ -391,23 +412,36 @@ def summarise(tmp_path: pathlib.Path, exposures: dict[int, list[int]]):
 def test_summary_file(tmp_path: pathlib.Path):
     summary = summarise(tmp_path, {10: [1, 2], 11: [3]})
 
-    assert summary.frameno.tolist() == [1, 2, 3]
-    assert summary.spec_frameno.tolist() == [10, 10, 11]
-    assert len(pandas.read_parquet(tmp_path / "a/b.parquet")) == 3
+    assert summary["frameno"].to_list() == [1, 2, 3]
+    assert summary["spec_frameno"].to_list() == [10, 10, 11]
+    assert len(polars.read_parquet(tmp_path / "a/b.parquet")) == 3
 
 
 def test_summary_file_large_exposure_number(tmp_path: pathlib.Path):
-    assert summarise(tmp_path, {66934: [1]}).spec_frameno.tolist() == [66934]
+    assert summarise(tmp_path, {66934: [1]})["spec_frameno"].to_list() == [66934]
 
     # The number is also correct in the file.
-    summary = pandas.read_parquet(tmp_path / "a/b.parquet")
-    assert summary.spec_frameno.tolist() == [66934]
-    assert summary.spec_frameno.dtype == "Int32"
+    summary = polars.read_parquet(tmp_path / "a/b.parquet")
+    assert summary["spec_frameno"].to_list() == [66934]
+    assert summary["spec_frameno"].dtype == polars.Int32
 
 
-@bug("the result of sorting the table is discarded")
 def test_summary_file_sorted(tmp_path: pathlib.Path):
-    assert summarise(tmp_path, {11: [3], 10: [1, 2]}).frameno.tolist() == [1, 2, 3]
+    assert summarise(tmp_path, {11: [3], 10: [1, 2]})["frameno"].to_list() == [1, 2, 3]
+
+
+def test_summary_file_other_columns(tmp_path: pathlib.Path):
+    """The tables may have been created with a version with other columns."""
+
+    files = [tmp_path / "a.parquet", tmp_path / "b.parquet"]
+    data = polars.DataFrame({"telescope": ["sci"], "frameno": [1]})
+    data.write_parquet(files[0])
+    data.with_columns(new=1.0, frameno=polars.lit(2)).write_parquet(files[1])
+
+    summary = coadd.create_summary_file(files, tmp_path / "summary.parquet")
+
+    assert summary["frameno"].to_list() == [1, 2]
+    assert summary["new"].to_list() == [None, 1.0]
 
 
 def test_coadd_to_database_errors(coadded, tmp_path, database, logs: list[str]):
@@ -470,7 +504,6 @@ def test_reprocess_agcam(
     assert len(solve_field.calls) == n_calls
 
 
-@bug("fails if an old frame cannot be solved, because there are no zero points")
 def test_reprocess_agcam_unsolved(agcam: pathlib.Path, solve_field: SolveField):
     file = agcam / "lvm.sci.agcam.east_00000006.fits"
     solve_field.fail()
@@ -642,10 +675,10 @@ def test_event_handler(tmp_path: pathlib.Path, processed: list, moved: bool):
 
     assert processed == [file]
     for table in ["frames", "guiderdata"]:
-        summary = pandas.read_parquet(
+        summary = polars.read_parquet(
             tmp_path / f"lvm.guider.mjd_{SJD}_{table}.parquet"
         )
-        assert summary.spec_frameno.tolist() == [5, 5]
+        assert summary["spec_frameno"].to_list() == [5, 5]
 
 
 def test_event_handler_ignored(tmp_path: pathlib.Path, processed: list):
@@ -722,7 +755,7 @@ def test_plot_guider_offsets_pa(
     solution: GlobalSolution, tmp_path: pathlib.Path, monkeypatch
 ):
     data = solution.guider_data()
-    data["pa_field"], data["pa"] = 180.0, 0.01
+    data = data.with_columns(pa_field=180.0, pa=0.01)
     monkeypatch.setattr(solution, "guider_data", lambda: data)
 
     plotting.plot_guider_offsets(tmp_path / "offsets.pdf", solution)

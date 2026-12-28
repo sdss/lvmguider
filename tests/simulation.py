@@ -27,8 +27,8 @@ from typing import Any, ClassVar
 
 import astropy.time
 import numpy
-import pandas
 import peewee
+import polars
 import pytest
 from astropy.io import fits
 from astropy.wcs import WCS
@@ -232,7 +232,7 @@ class Sky:
 
         return wcs
 
-    def _create_stars(self, n_stars: int) -> pandas.DataFrame:
+    def _create_stars(self, n_stars: int) -> polars.DataFrame:
         """Creates a catalogue with the columns that are queried from the database."""
 
         stars = []
@@ -244,19 +244,23 @@ class Sky:
                     pixels.append(new)
 
             coords = self.camera_wcs(camera).wcs_pix2world(numpy.array(pixels), 0)
-            stars.append(pandas.DataFrame(coords, columns=["ra", "dec"]))
+            stars.append(coords)
 
-        df = pandas.concat(stars, ignore_index=True)
-        mag = self.rng.uniform(11, 14, len(df))
+        ra, dec = numpy.concatenate(stars).T
+        mag = self.rng.uniform(11, 14, len(ra))
 
-        df.insert(0, "source_id", numpy.arange(len(df)) + 1000)
-        df["pmra"] = 0.0
-        df["pmdec"] = 0.0
-        df["phot_g_mean_mag"] = mag
-        df["lmag_ab"] = mag
-        df["lflux"] = 1.0
-
-        return df
+        return polars.DataFrame(
+            {
+                "source_id": numpy.arange(len(ra)) + 1000,
+                "ra": ra,
+                "dec": dec,
+                "pmra": numpy.zeros(len(ra)),
+                "pmdec": numpy.zeros(len(ra)),
+                "phot_g_mean_mag": mag,
+                "lmag_ab": mag,
+                "lflux": numpy.ones(len(ra)),
+            }
+        )
 
     def sigma(self) -> float:
         """Sigma of the stars, in pixels, for the current focus."""
@@ -266,14 +270,14 @@ class Sky:
     def pixels(self, camera: str) -> numpy.ndarray:
         """Pixels of the stars in a camera, with the first pixel as zero."""
 
-        coords = self.stars.loc[:, ["ra", "dec"]].to_numpy()
+        coords = self.stars.select("ra", "dec").to_numpy()
         return self.camera_wcs(camera).wcs_world2pix(coords, 0)
 
     def flux(self) -> numpy.ndarray:
         """Counts per second of each star, for a zero point of ``ZERO_POINT``."""
 
         # The code defines ZP = -2.5 * log10(flux * gain) - mag.
-        return 10 ** (-0.4 * (ZERO_POINT + self.stars.lmag_ab.to_numpy())) / GAIN
+        return 10 ** (-0.4 * (ZERO_POINT + self.stars["lmag_ab"].to_numpy())) / GAIN
 
     def image(self, camera: str, exposure_time: float) -> numpy.ndarray:
         """Returns the image from a camera."""
@@ -587,7 +591,7 @@ echo "Field solved"
 class SimulatedDatabase:
     """Replaces PostgreSQL with SQLite, including the functions used by the guider."""
 
-    def __init__(self, path: pathlib.Path, stars: pandas.DataFrame):
+    def __init__(self, path: pathlib.Path, stars: polars.DataFrame):
         self.path = path
         self.path.mkdir(parents=True, exist_ok=True)
 
@@ -596,10 +600,13 @@ class SimulatedDatabase:
         self.databases: list[peewee.SqliteDatabase] = []
 
         with self._sqlite("catalogdb") as conn:
-            gaia = stars.drop(columns=["lmag_ab", "lflux"])
-            gaia.to_sql("gaia_dr3_source", conn, index=False)
-            lmag = stars.loc[:, ["source_id", "lmag_ab", "lflux"]]
-            lmag.to_sql("lvm_magnitude", conn, index=False)
+            for table, data in {
+                "gaia_dr3_source": stars.drop("lmag_ab", "lflux"),
+                "lvm_magnitude": stars.select("source_id", "lmag_ab", "lflux"),
+            }.items():
+                columns, values = ", ".join(data.columns), ", ".join("?" * data.width)
+                conn.execute(f"CREATE TABLE {table} ({columns})")
+                conn.executemany(f"INSERT INTO {table} VALUES ({values})", data.rows())
 
         from lvmguider.tools import get_model
 
@@ -624,12 +631,19 @@ class SimulatedDatabase:
         finally:
             conn.close()
 
-    def table(self, name: str) -> pandas.DataFrame:
+    def table(self, name: str) -> polars.DataFrame:
         """Returns the contents of a table."""
 
         schema, table = name.split(".")
         with self._sqlite(schema) as conn:
-            return pandas.read_sql(f"SELECT * FROM {table}", conn)
+            cursor = conn.execute(f"SELECT * FROM {table}")
+            columns = [column[0] for column in cursor.description]
+            return polars.DataFrame(
+                cursor.fetchall(),
+                schema=columns,
+                orient="row",
+                infer_schema_length=None,
+            )
 
     def connect(self, **kwargs) -> peewee.SqliteDatabase:
         """Replaces ``peewee.PostgresqlDatabase``."""
@@ -712,7 +726,7 @@ def patch_time(monkeypatch: pytest.MonkeyPatch, clock: Clock):
 
 
 def patch_database(
-    monkeypatch: pytest.MonkeyPatch, path: pathlib.Path, stars: pandas.DataFrame
+    monkeypatch: pytest.MonkeyPatch, path: pathlib.Path, stars: polars.DataFrame
 ) -> SimulatedDatabase:
     """Replaces the PostgreSQL database."""
 
@@ -760,7 +774,7 @@ def create_exposure(path: pathlib.Path):
     header["INTEND"] = "2026-01-15T03:15:00.000"
     header["IMAGETYP"] = "object"
 
-    stars: list[pandas.DataFrame] = []
+    stars: list[polars.DataFrame] = []
     for telescope in ["sci", "spec"]:
         with pytest.MonkeyPatch.context() as monkeypatch:
             clock = Clock()
@@ -788,12 +802,12 @@ def create_exposure(path: pathlib.Path):
             loop.close()
 
         stars.append(
-            sky.stars.assign(source_id=sky.stars.source_id + 1000 * len(stars))
+            sky.stars.with_columns(polars.col("source_id") + 1000 * len(stars))
         )
         header[f"G{telescope.upper()}FR0"] = 1
         header[f"G{telescope.upper()}FRN"] = 6
 
-    pandas.concat(stars).to_csv(path / "stars.csv", index=False)
+    polars.concat(stars).write_csv(path / "stars.csv")
 
     file = path / "spectro" / str(SJD) / "sdR-s-b1-00012345.fits.gz"
     file.parent.mkdir(parents=True)

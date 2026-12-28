@@ -15,18 +15,19 @@ import pathlib
 import re
 import warnings
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
-from functools import partial
+from functools import cache, partial
 from time import time
 
 from typing import TYPE_CHECKING, Any
 
 import numpy
 import numpy.typing as npt
-import pandas
 import peewee
 import pgpasslib
+import polars
+import polars.selectors as cs
 import sep
 from astropy.io import fits
 from astropy.stats import sigma_clip
@@ -51,6 +52,19 @@ _DATEOBS_CACHE: dict[str, Time | None] = {}
 
 
 AnyPath = os.PathLike | str
+
+
+#: Columns of the table of sources that are queried from the database.
+GAIA_COLUMNS = [
+    "source_id",
+    "ra",
+    "dec",
+    "pmra",
+    "pmdec",
+    "phot_g_mean_mag",
+    "lmag_ab",
+    "lflux",
+]
 
 
 async def run_in_executor(fn, *args, catch_warnings=False, executor="thread", **kwargs):
@@ -265,19 +279,105 @@ def get_db_connection(
     return conn
 
 
-def get_model(key: str):
+@contextmanager
+def database_connection(**connection_params) -> Generator[peewee.PostgresqlDatabase]:
+    """Connects to the LVM database, and closes the connection when done.
+
+    Parameters
+    ----------
+    connection_params
+        Connection parameters to pass to `.get_db_connection`.
+
+    Raises
+    ------
+    RuntimeError
+        If it is not possible to connect to the database.
+
+    """
+
+    conn = get_db_connection(**connection_params)
+
+    try:
+        conn.connect()
+    except (OperationalError, peewee.OperationalError) as err:
+        raise RuntimeError(f"Cannot connect to database: {err}") from err
+
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+@cache
+def read_datamodel() -> dict[str, dict[str, Any]]:
+    """Reads the guider datamodel. The file is only read once."""
+
+    return read_yaml_file(pathlib.Path(__file__).parent / "etc/datamodel.yml")
+
+
+def get_model(key: str) -> dict[str, Any]:
     """Returns a key from the guider datamodel."""
 
-    datamodel = read_yaml_file(pathlib.Path(__file__).parent / "etc/datamodel.yml")
-
-    return datamodel[key]
+    return read_datamodel()[key]
 
 
-def dataframe_from_model(model_name: str):
-    """Reads a data model and returns an empty data frame with the right types."""
+def nan_to_null(df: polars.DataFrame) -> polars.DataFrame:
+    """Replaces ``NaN`` with null, which is how missing values are always stored."""
 
-    model = get_model(model_name)
-    return pandas.DataFrame({k: pandas.Series(dtype=v) for k, v in model.items()})
+    return df.with_columns(cs.float().fill_nan(None))
+
+
+def to_valid_array(column: polars.Series) -> npt.NDArray[numpy.float64]:
+    """Returns the values of a column that are not null or ``NaN``.
+
+    The array has double precision, so that it can be used to calculate statistics.
+
+    """
+
+    data = column.cast(polars.Float64).drop_nulls().drop_nans()
+
+    return data.to_numpy()
+
+
+def dataframe_from_model(
+    model_name: str,
+    data: polars.DataFrame | Sequence[Mapping[str, Any]] = (),
+) -> polars.DataFrame:
+    """Returns a data frame with the columns and types from a data model.
+
+    Parameters
+    ----------
+    model_name
+        The name of the model.
+    data
+        The data, as another data frame or a sequence with a dictionary for each
+        row. The columns that are missing are filled with nulls, and those that are
+        not in the model are ignored. By default returns an empty data frame.
+
+    """
+
+    schema = {
+        name: getattr(polars, dtype) for name, dtype in get_model(model_name).items()
+    }
+
+    if isinstance(data, polars.DataFrame):
+        df = data.select(
+            polars.col(name).cast(dtype)
+            if name in data.columns
+            else polars.lit(None, dtype=dtype).alias(name)
+            for name, dtype in schema.items()
+        )
+    else:
+        columns = {name: [row.get(name) for row in data] for name in schema}
+        df = polars.DataFrame(columns, schema=schema)
+
+    return nan_to_null(df)
+
+
+def read_sources(path: str | os.PathLike) -> polars.DataFrame:
+    """Reads a table of sources."""
+
+    return dataframe_from_model("SOURCES", polars.read_parquet(pathlib.Path(path)))
 
 
 def header_from_model(model_name: str):
@@ -358,21 +458,14 @@ def get_gaia_sources(wcs: WCS, db_connection_params: dict[str, Any] | None = Non
     # A bit larger than reality to account for WCS imprecision.
     CAM_FOV = max(XZ_AG_FRAME) / 3600 * 1.2
 
-    conn = get_db_connection(**db_connection_params)
-
-    try:
-        conn.connect()
-    except OperationalError as err:
-        raise RuntimeError(f"Cannot connect to database: {err}")
-
     # Get RA/Dec of centre of frame.
     ra, dec = wcs.pixel_to_world_values(*XZ_AG_FRAME)
 
     # Query lvm_magnitude and gaia_dr3_source in a radial query around RA/Dec.
     gdr3_sch, gdr3_table = config["database"]["gaia_dr3_source_table"].split(".")
     lmag_sch, lmag_table = config["database"]["lvm_magnitude_table"].split(".")
-    GDR3 = peewee.Table(gdr3_table, schema=gdr3_sch).bind(conn)
-    LMAG = peewee.Table(lmag_table, schema=lmag_sch).bind(conn)
+    GDR3 = peewee.Table(gdr3_table, schema=gdr3_sch)
+    LMAG = peewee.Table(lmag_table, schema=lmag_sch)
 
     query = (
         GDR3.select(
@@ -402,23 +495,17 @@ def get_gaia_sources(wcs: WCS, db_connection_params: dict[str, Any] | None = Non
         .dicts()
     )
 
-    with conn.atomic():
+    with database_connection(**db_connection_params) as conn, conn.atomic():
         conn.execute_sql("SET LOCAL work_mem='2GB'")
         conn.execute_sql("SET LOCAL enable_seqscan=false")
-        data = query.execute(conn)
+        data = list(query.execute(conn))
 
-    df = pandas.DataFrame.from_records(data)
-
-    # Cast to correct types
-    for column in ["pmra", "pmdec", "phot_g_mean_mag", "lmag_ab", "lflux"]:
-        df[column] = df[column].astype(numpy.float32)
-
-    return df
+    return dataframe_from_model("SOURCES", data).select(GAIA_COLUMNS)
 
 
 def estimate_zeropoint(
     image: ARRAY_2D_F32,
-    sources: pandas.DataFrame,
+    sources: polars.DataFrame,
     gain: float = 5,
     ap_radius: float = 6,
     ap_bkgann: tuple[float, float] = (6, 10),
@@ -444,7 +531,7 @@ def estimate_zeropoint(
     Returns
     -------
     zp_data
-        A Pandas data frame with the same length as the input ``sources`` with
+        A data frame with the same length and order as the input ``sources`` with
         columns from the aperture photometry results and the LVM zero point.
 
     """
@@ -452,8 +539,8 @@ def estimate_zeropoint(
     # Do aperture photometry around the detections.
     flux_adu, fluxerr_adu, _ = sep.sum_circle(
         image,
-        sources.x,
-        sources.y,
+        sources["x"].to_numpy(),
+        sources["y"].to_numpy(),
         ap_radius,
         bkgann=ap_bkgann,
         gain=gain,
@@ -463,21 +550,19 @@ def estimate_zeropoint(
     # of an object that produces 1 count per second on the detector.
     # For an arbitrary object producing DT counts per second then
     # m = -2.5 x log10(DN) - ZP
+    zp = numpy.full(len(sources), numpy.nan)
     valid = flux_adu > 0
-    zp = -2.5 * numpy.log10(flux_adu[valid] * gain) - sources.lmag_ab[valid]
+    zp[valid] = -2.5 * numpy.log10(flux_adu[valid] * gain)
+    zp -= sources["lmag_ab"].to_numpy()
 
-    df = pandas.DataFrame(columns=["ap_flux", "ap_fluxerr", "zp"], dtype=numpy.float32)
-
-    # There is a weirdness in Pandas that if flux_adu is a single value then the
-    # .loc[:, "ap_flux"] would not set any values. So we replace the entire column
-    # but endure the dtypes.
-    df["ap_flux"] = flux_adu.astype(numpy.float32)
-    df["ap_fluxerr"] = fluxerr_adu.astype(numpy.float32)
-    df.loc[valid, "zp"] = zp.astype(numpy.float32)
-
-    df.index = sources.index
-
-    return df
+    return nan_to_null(
+        polars.DataFrame(
+            {"ap_flux": flux_adu, "ap_fluxerr": fluxerr_adu, "zp": zp},
+            schema_overrides=dict.fromkeys(
+                ["ap_flux", "ap_fluxerr", "zp"], polars.Float32
+            ),
+        )
+    )
 
 
 def get_dark_subtracted_data(
@@ -912,7 +997,7 @@ def isot_to_sjd(isot: str):
 
 
 def dataframe_to_database(
-    df: pandas.DataFrame,
+    df: polars.DataFrame,
     table_name: str,
     delete_columns: str | list[str] | None = None,
     raise_on_error: bool = True,
@@ -943,50 +1028,26 @@ def dataframe_to_database(
 
     """
 
-    df = df.copy()
-    conn = get_db_connection(**connection_params)
+    schema, _, name = table_name.rpartition(".")
+    table = peewee.Table(name, schema=schema or None, columns=df.columns)
 
-    try:
-        conn.connect()
-    except OperationalError as err:
-        if raise_on_error:
-            raise RuntimeError(f"Cannot connect to database: {err}")
-        else:
-            log.error(f"Cannot connect to database: {err}")
-            return
-
-    records = df.to_dict(orient="records")
-
-    schema: str | None
-    if "." in table_name:
-        schema, table_name = table_name.split(".")
-    else:
-        schema = None
-
-    table = peewee.Table(table_name, schema=schema, columns=list(df.columns))
-    table.bind(conn)
+    if isinstance(delete_columns, str):
+        delete_columns = [delete_columns]
 
     try:
         # Use a transaction to keep the existing rows if the new ones are not inserted.
-        with conn.atomic():
+        with database_connection(**connection_params) as conn, conn.atomic():
             if delete_columns is not None:
-                if isinstance(delete_columns, str):
-                    delete_columns = [delete_columns]
-
-                uniq = df[delete_columns].drop_duplicates().astype("object")
-                for values in uniq.itertuples(index=False, name=None):
+                for row in df.select(delete_columns).unique().iter_rows(named=True):
                     query = table.delete()
-                    for column, value in zip(delete_columns, values):
+                    for column, value in row.items():
                         query = query.where(getattr(table, column) == value)
-                    query.execute()
+                    query.execute(conn)
 
-            table.insert(records).execute()
-
-        conn.close()
+            table.insert(nan_to_null(df).to_dicts()).execute(conn)
 
     except Exception as err:
-        if not raise_on_error:
-            log.error(f"Error inserting data into database: {err}")
-            return
+        if raise_on_error:
+            raise
 
-        raise
+        log.error(f"Error inserting data into database: {err}")
