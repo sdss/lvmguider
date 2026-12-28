@@ -78,7 +78,12 @@ def pytest_asyncio_loop_factories(config: pytest.Config, item: pytest.Item):
 def no_network(monkeypatch: pytest.MonkeyPatch):
     """Prevents any connection to other computers or to a real database."""
 
+    socket_connect = socket.socket.connect
+
     def connect(self, address):
+        # Local sockets are used by multiprocessing to start processes.
+        if self.family == socket.AF_UNIX:
+            return socket_connect(self, address)
         raise RuntimeError(f"A test tried to connect to {address!r}.")
 
     def connect_database(*args, **kwargs):
