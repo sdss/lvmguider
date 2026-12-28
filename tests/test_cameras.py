@@ -282,7 +282,6 @@ async def test_database(
     assert (frames.fwhm > 3).all()
 
 
-@bug("the rows of other nights with the same frame number are deleted")
 async def test_database_keeps_other_nights(
     cameras: Cameras, command: Any, database: SimulatedDatabase, lvm: SimulatedLVM
 ):

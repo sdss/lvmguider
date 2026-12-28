@@ -240,7 +240,6 @@ async def test_database(actor, database: SimulatedDatabase):
     assert {connection["database"] for connection in database.connections} == {"lvmdb"}
 
 
-@bug("only the row of the first camera is deleted before updating agcam_frame")
 async def test_database_no_duplicates(actor, database: SimulatedDatabase):
     await run(actor, f"{GUIDE} --one")
 
