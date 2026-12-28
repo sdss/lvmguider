@@ -143,7 +143,7 @@ async def adjust_focus(
             relative = False  # We always calculate an absolute focus here.
 
             command.debug(
-                f"Reference temperature: {c_temp:.2f} C. "
+                f"Reference temperature: {ref_focus.temperature:.2f} C. "
                 f"Delta temperature: {delta_t:.2f} C."
             )
 

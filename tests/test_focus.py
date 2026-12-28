@@ -21,8 +21,6 @@ from astropy.io import fits
 
 from lvmguider.focus import Focuser
 
-from .markers import bug
-
 
 if TYPE_CHECKING:
     from .simulation import SimulatedLVM, Sky
@@ -118,7 +116,6 @@ async def test_focus_uses_temperature(command: Any, lvm: SimulatedLVM, sky: Sky)
     assert numpy.mean(sweep) == pytest.approx(35.415, abs=0.01)
 
 
-@bug("numpy.arange adds an additional point due to the floating point precision")
 @pytest.mark.parametrize("guess", [20])
 async def test_focus_number_of_steps(command: Any, lvm: SimulatedLVM, guess: float):
     lvm.sky.best_focus = guess
@@ -127,16 +124,7 @@ async def test_focus_number_of_steps(command: Any, lvm: SimulatedLVM, guess: flo
     assert len(command.get("focus_point")) == 7
 
 
-@pytest.mark.parametrize(
-    "fit_method",
-    [
-        "parabola",
-        pytest.param(
-            "spline",
-            marks=bug("with a spline the best focus is always inside the range"),
-        ),
-    ],
-)
+@pytest.mark.parametrize("fit_method", ["spline", "parabola"])
 async def test_focus_outside_range(
     command: Any, lvm: SimulatedLVM, sky: Sky, fit_method: str
 ):
@@ -151,7 +139,11 @@ async def test_focus_outside_range(
         "warning"
     )
     assert positions(lvm)[7:14] == pytest.approx(numpy.arange(33.8, 36.3, 0.4))
-    assert sky.focus == pytest.approx(35.9, abs=0.15)
+
+    # The FWHM is not a parabola, so if the data is not symmetric around the best focus
+    # the result of that fit is not accurate.
+    tolerance = 0.05 if fit_method == "spline" else 0.5
+    assert sky.focus == pytest.approx(35.9, abs=tolerance)
 
 
 async def test_focus_bad_range(command: Any, lvm: SimulatedLVM):
@@ -308,6 +300,16 @@ def test_fit_focus(fit_method: str):
     assert fit["xmin"] == pytest.approx(35.1, abs=0.03)
     assert fit["ymin"] == pytest.approx(1.2, abs=0.03)
     assert fit["R2"] > 0.99
+    assert fit["in_range"]
+
+
+@pytest.mark.parametrize("best", [34.0, 36.0])
+@pytest.mark.parametrize("fit_method", ["spline", "parabola"])
+def test_fit_focus_out_of_range(fit_method: str, best: float):
+    fwhm = [2 * (focus - best) ** 2 + 1.2 for focus in FOCUS]
+    fit = Focuser("sci").fit_focus(create_data(FOCUS, fwhm), fit_method)
+
+    assert not fit["in_range"]
 
 
 def test_fit_focus_bad_method():
@@ -315,7 +317,6 @@ def test_fit_focus_bad_method():
         Focuser("sci").fit_focus(create_data(FOCUS, FOCUS), "other")
 
 
-@bug("the maximum of an inverted parabola is accepted as the best focus")
 def test_fit_focus_inverted_parabola():
     fwhm = [5 - 2 * (focus - 35.1) ** 2 for focus in FOCUS]
 
@@ -323,7 +324,6 @@ def test_fit_focus_inverted_parabola():
         Focuser("sci").fit_focus(create_data(FOCUS, fwhm), "parabola")
 
 
-@bug("the spline needs at least four points, but three are accepted")
 def test_fit_focus_three_points():
     fit = Focuser("sci").fit_focus(create_data([34.8, 35, 35.2], [1.5, 1.2, 1.5]))
 
@@ -368,7 +368,7 @@ async def test_reprocess(command: Any, lvm: SimulatedLVM):
         "lvmguider.cameras",
         "lvmguider.coadd",
         "lvmguider.guider",
-        pytest.param("lvmguider.focus", marks=bug("circular import")),
+        "lvmguider.focus",
     ],
 )
 def test_import(module: str):
@@ -431,7 +431,6 @@ async def test_adjust_focus_reference(actor, lvm: SimulatedLVM, sky: Sky):
     assert sky.focus == pytest.approx(34.5 + 0.1225, abs=0.001)
 
 
-@bug("reports the current temperature as the reference temperature")
 async def test_adjust_focus_message(actor, lvm: SimulatedLVM):
     await run(actor, "adjust-focus --reference 35")
 

@@ -24,7 +24,6 @@ from scipy.interpolate import UnivariateSpline
 
 from sdsstools.logger import get_logger
 
-from lvmguider.actor.actor import ReferenceFocus
 from lvmguider.tools import read_sources, run_in_executor
 
 
@@ -48,7 +47,8 @@ def fit_parabola(x_arr: list[float], y_arr: list[float], y_err: list[float]):
 def fit_spline(x: numpy.ndarray, y: numpy.ndarray, w: numpy.ndarray | None = None):
     """Fits a spline to data."""
 
-    spl = UnivariateSpline(x, y, w=w)
+    # A cubic spline needs at least four points.
+    spl = UnivariateSpline(x, y, w=w, k=min(3, len(x) - 1))
 
     corr_matrix = numpy.corrcoef(y, spl(x))
     R2 = corr_matrix[0, 1] ** 2
@@ -122,6 +122,9 @@ class Focuser:
 
         """
 
+        # Prevent a circular import, since the actor imports this module.
+        from lvmguider.actor.actor import ReferenceFocus
+
         cameras = command.actor.cameras
 
         steps = int(steps)
@@ -134,11 +137,7 @@ class Focuser:
 
         assert initial_guess is not None
 
-        focus_grid = numpy.arange(
-            initial_guess - (steps // 2) * step_size,
-            initial_guess + (steps // 2 + 1) * step_size,
-            step_size,
-        )
+        focus_grid = initial_guess + (numpy.arange(steps) - steps // 2) * step_size
 
         if numpy.any(focus_grid <= 0):
             # If the sweep is being repeated the focuser has already moved.
@@ -201,8 +200,7 @@ class Focuser:
             sources = polars.concat(source_list)
             fit_data = self.fit_focus(sources, fit_method=fit_method)
 
-        focus = fit_data["xmin"]
-        if focus < numpy.min(focus_grid) or focus > numpy.max(focus_grid):
+        if not fit_data["in_range"]:
             command.warning("Best focus is outside the range of the focus sweep.")
             if require_best_to_be_in_range:
                 command.warning("Repeating the focus sweep with double step size.")
@@ -358,7 +356,13 @@ class Focuser:
         sources: polars.DataFrame,
         fit_method: str = "spline",
     ) -> dict[str, Any]:
-        """Fits the data and returns the best focus and measured FWHM."""
+        """Fits the data and returns the best focus and measured FWHM.
+
+        The output includes ``in_range``, which is false if the best focus is outside
+        the range of the data. The spline is not extrapolated, so in that case the
+        minimum is at one of the ends.
+
+        """
 
         sources_valid = sources.filter(polars.col("valid") == 1)
 
@@ -371,10 +375,22 @@ class Focuser:
                 sources_valid["yrms"].to_list(),
             )
 
+            if a <= 0:
+                raise ValueError("The fit to the focus data does not have a minimum.")
+
             xmin = -b / 2 / a
             ymin = a * xmin**2 + b * xmin + c
 
-            return {"xmin": xmin, "ymin": ymin, "R2": R2, "coeffs": [a, b, c]}
+            x = sources_valid["dt"].to_numpy()
+            in_range = bool(x.min() <= xmin <= x.max())
+
+            return {
+                "xmin": xmin,
+                "ymin": ymin,
+                "R2": R2,
+                "in_range": in_range,
+                "coeffs": [a, b, c],
+            }
 
         elif fit_method == "spline":
             fwhm = (
@@ -406,7 +422,13 @@ class Focuser:
             xmin = x_refine[arg_min]
             ymin = y_refine[arg_min]
 
-            return {"xmin": xmin, "ymin": ymin, "R2": R2, "spline": spline}
+            return {
+                "xmin": xmin,
+                "ymin": ymin,
+                "R2": R2,
+                "in_range": bool(0 < arg_min < len(x_refine) - 1),
+                "spline": spline,
+            }
 
         else:
             raise ValueError("Invalid fit method.")

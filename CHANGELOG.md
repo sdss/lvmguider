@@ -38,6 +38,12 @@
   * `expose --loop` can be stopped with `stop`, and is rejected if the guider is running.
   * Wait for the cameras, and reconnect them after a timeout, if they do not report their status. Previously they were considered idle.
   * Keep the additional header keywords, such as `ISFSWEEP`, if the exposure is retried.
+* Focus:
+  * Repeat the sweep with a step twice as large if the best focus is outside its range, also when fitting a spline, which is the default. Previously the end of the range was accepted as the best focus.
+  * Fail if the parabola does not have a minimum, instead of moving to its maximum.
+  * Fit a spline to sweeps with only three points, and never add an additional point to the sweep.
+  * `adjust-focus` reports the correct reference temperature.
+  * Fix importing `lvmguider.focus` before the actor.
 
 ### ⚙️ Engineering
 
