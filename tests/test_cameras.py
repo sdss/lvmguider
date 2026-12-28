@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import pathlib
 
 from typing import TYPE_CHECKING, Any
 
@@ -22,13 +23,10 @@ from lvmguider.extraction import extract_sources
 from lvmguider.maskbits import GuiderStatus
 from lvmguider.tools import get_dark_subtracted_data, wait_until_cameras_are_idle
 
-from .markers import bug
 from .simulation import AG_SHAPE
 
 
 if TYPE_CHECKING:
-    import pathlib
-
     from .simulation import SimulatedDatabase, SimulatedLVM
 
 
@@ -89,7 +87,6 @@ async def test_header_keywords(cameras: Cameras, command: Any):
     assert all(fits.getval(file, "ISFSWEEP", "PROC") for file in filenames)
 
 
-@bug("the header keywords are lost when the exposure is retried")
 async def test_header_keywords_retry(cameras: Cameras, command: Any, lvm: SimulatedLVM):
     lvm.failures["agcam expose"] = 1
     filenames, *_ = await cameras.expose(command, header_keywords={"ISFSWEEP": True})
@@ -226,11 +223,10 @@ async def test_dark_after_restart(cameras: Cameras, command: Any):
     assert all("00000001" in fits.getval(fn, "DARKFILE", "PROC") for fn in filenames)
 
 
-@bug("the name of the last dark is searched in the directory of the new night")
 async def test_dark_from_previous_night(
     cameras: Cameras, command: Any, lvm: SimulatedLVM
 ):
-    await cameras.expose(command, flavour="dark")
+    dark_files, *_ = await cameras.expose(command, flavour="dark")
 
     await asyncio.sleep(86400)
     lvm.path = lvm.path.with_name("61056")
@@ -240,7 +236,12 @@ async def test_dark_from_previous_night(
     # The level is 500 counts in the image and 400 in the dark, in 5 seconds. Since the
     # frame numbers restart, the image may be subtracted from itself.
     data, dark_subtracted = get_dark_subtracted_data(filename)
-    assert numpy.median(data) == pytest.approx(20 if dark_subtracted else 0, abs=0.5)
+    assert dark_subtracted
+    assert numpy.median(data) == pytest.approx(20, abs=0.5)
+
+    # The path is complete, since the dark is in other directory.
+    dark_file = fits.getval(filename, "DARKFILE", "PROC")
+    assert pathlib.Path(dark_file) in dark_files
 
 
 async def test_focus_position_not_available(
@@ -337,20 +338,39 @@ async def test_expose_command_fails(actor, lvm: SimulatedLVM):
     assert command.status.did_fail
 
 
-@bug("the expose loop cannot be stopped")
-async def test_expose_command_loop(actor, lvm: SimulatedLVM):
+@pytest.mark.parametrize("stop", ["stop", "stop --soft"])
+async def test_expose_command_loop(actor, lvm: SimulatedLVM, stop: str):
     command = await actor.invoke_mock_command("expose -t 2 --loop")
     while len(lvm.exposure_ends) < 2:
         await asyncio.sleep(0.1)
 
     try:
-        await run(actor, "stop")
+        await run(actor, stop)
         await asyncio.wait([command], timeout=30)
         assert command.done()
+        assert command.status.did_succeed
+        assert actor.status == GuiderStatus.IDLE
+
+        n_exposures = len(lvm.exposure_ends)
+        await asyncio.sleep(30)
+        assert len(lvm.exposure_ends) == n_exposures
     finally:
         # Stop the loop so that it does not affect other tests.
         lvm.failures["agcam expose"] = 4
         await command
+
+
+async def test_expose_command_loop_while_guiding(actor, lvm: SimulatedLVM):
+    guide = await actor.invoke_mock_command("guide 85 -50")
+    while len(lvm.exposure_ends) < 1:
+        await asyncio.sleep(0.1)
+
+    task = actor.guide_task
+    assert (await run(actor, "expose --loop")).status.did_fail
+    assert actor.guide_task is task or task.done()
+
+    await run(actor, "stop")
+    await guide
 
 
 async def test_wait_until_idle(command: Any, lvm: SimulatedLVM):
@@ -387,7 +407,6 @@ async def test_wait_until_idle_fails(command: Any, lvm: SimulatedLVM, failure: s
         await wait_until_cameras_are_idle(command)
 
 
-@bug("cameras that do not report their status are considered idle")
 async def test_wait_until_idle_no_cameras(command: Any, monkeypatch):
     from .simulation import Sky
 

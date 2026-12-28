@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from typing import TYPE_CHECKING
 
 import click
@@ -52,6 +54,12 @@ async def expose(
 ):
     """Exposes the cameras without guiding."""
 
+    actor = command.actor
+
+    # The loop replaces the guide task, so that it can be stopped.
+    if loop and actor.guide_task is not None and not actor.guide_task.done():
+        return command.fail("Guider is not idle. Stop the guide loop.")
+
     await wait_until_cameras_are_idle(command)
 
     # Force the cameras to check the last image.
@@ -60,19 +68,29 @@ async def expose(
     if flavour not in ["object", "dark", "bias"]:
         return command.fail("Invalid flavour.")
 
-    while True:
-        try:
+    async def expose_cameras():
+        while True:
             await command.actor.cameras.expose(
                 command,
                 exposure_time=exposure_time,
                 flavour=flavour,
                 extract_sources=True,
             )
-        except Exception as err:
-            return command.fail(error=err)
 
-        if loop is False or (command.actor.status & GuiderStatus.STOPPING):
-            break
+            if loop is False or (command.actor.status & GuiderStatus.STOPPING):
+                break
+
+    task = asyncio.create_task(expose_cameras())
+    if loop:
+        actor.guide_task = task
+
+    try:
+        await task
+    except asyncio.CancelledError:
+        # This means that the stop command was issued. All good.
+        pass
+    except Exception as err:
+        return command.fail(error=err)
 
     command.actor.status = GuiderStatus.IDLE
 

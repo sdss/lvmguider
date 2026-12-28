@@ -108,6 +108,7 @@ class Cameras:
                     flavour=flavour,
                     extract_sources=extract_sources,
                     nretries=nretries - 1,
+                    header_keywords=header_keywords,
                 )
 
             else:
@@ -137,6 +138,7 @@ class Cameras:
                     flavour=flavour,
                     extract_sources=extract_sources,
                     nretries=nretries - 1,
+                    header_keywords=header_keywords,
                 )
             else:
                 raise RuntimeError("Run out of retries. Exposing failed.")
@@ -158,7 +160,7 @@ class Cameras:
             header = header_from_model("PROC")
             header["TELESCOP"] = self.telescope
             header["CAMNAME"] = camname
-            header["DARKFILE"] = os.path.basename(dark_file)
+            header["DARKFILE"] = self._get_dark_keyword(fn, dark_file)
             header["DIRNAME"] = str(fn.absolute().parent)
             header["GUIDERV"] = __version__
             header["WCSMODE"] = "none"
@@ -337,6 +339,27 @@ class Cameras:
             return pathlib.Path(dark_file)
 
         return None
+
+    def _get_dark_keyword(
+        self,
+        filename: pathlib.Path,
+        dark_file: str | pathlib.Path,
+    ) -> str:
+        """Returns the value of ``DARKFILE`` for an image.
+
+        This is the name of the dark or, if it is not in the same directory as the
+        image (for example, if it was taken during the previous night), its full path.
+
+        """
+
+        if not dark_file:
+            return ""
+
+        dark_path = pathlib.Path(dark_file).absolute()
+        if dark_path.parent == filename.absolute().parent:
+            return dark_path.name
+
+        return str(dark_path)
 
     def _write_dark_info(self, cam_name: str, filename: str):
         """Writes a file with the current dark frame."""

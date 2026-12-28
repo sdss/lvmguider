@@ -976,7 +976,8 @@ async def wait_until_cameras_are_idle(
             if "status" in reply.message:
                 states.append(reply.message["status"]["camera_state"])
 
-        if all(state == "idle" for state in states):
+        # If there are no replies the cameras are not connected.
+        if len(states) > 0 and all(state == "idle" for state in states):
             # After the exposure is complete basecam sleeps for 0.5 seconds to
             # allow notification catchup and such. If a check happens during that
             # time the cameras would be idle but the command not done, so if we

@@ -33,6 +33,11 @@
   * Increase the exposure time, up to 18 seconds, while the frames cannot be solved. It goes back to the requested exposure time when a frame is solved.
   * Do not leave the `PROCESSING` bit set in the status after a frame that cannot be solved.
   * `GUIDMODE` in the `lvm.guider` files is the mode with which the frame was solved, not the one after it. The frame that completes the acquisition is now `acquisition`, and is not included in the statistics of the co-adds that use only guide frames.
+* Cameras:
+  * If the last dark was taken in a previous night, use that file. Previously a file with the same name in the new night was used, which could be a sky frame. In that case `DARKFILE` has the full path to the dark.
+  * `expose --loop` can be stopped with `stop`, and is rejected if the guider is running.
+  * Wait for the cameras, and reconnect them after a timeout, if they do not report their status. Previously they were considered idle.
+  * Keep the additional header keywords, such as `ISFSWEEP`, if the exposure is retried.
 
 ### ⚙️ Engineering
 
