@@ -15,6 +15,7 @@ PROC:
   REFFILE: [null, 'Astrom. solution ref. file']
   ISFSWEEP: [false, 'Is the exposure part of a focus sweep?']
   SOLVED: [false, 'Was an astrometric solution found?']
+  SOLVET: [null, '[s] Time needed to solve the frame']
   WCSMODE: ['none', 'Method for fitting the astrometric solution']
 
 SOURCES:

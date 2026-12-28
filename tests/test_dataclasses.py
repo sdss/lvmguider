@@ -117,7 +117,6 @@ async def test_open_guider_zero_offset(guided: GuiderSolution, lvm: SimulatedLVM
     assert GuiderSolution.open(lvm.path / GUIDER_FILE).dec_off == 0
 
 
-@bug("the time to solve is not written to the lvm.agcam files")
 async def test_open_guider_solve_time(guided: GuiderSolution, lvm: SimulatedLVM):
     assert guided.solve_time is not None
 

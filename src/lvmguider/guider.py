@@ -722,6 +722,7 @@ class Guider:
                 "ZEROPT": zeropt if not numpy.isnan(zeropt) else None,
                 "REFFILE": reffile,
                 "SOLVED": solution.solved,
+                "SOLVET": nan_or_none(solution.solve_time, 3),
                 "WCSMODE": solution.wcs_mode,
                 **wcs_cards,
             }
