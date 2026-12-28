@@ -50,6 +50,11 @@
   * `PADRIFT`, and the QA plots of the PA, are correct if the PA crosses 360 or, for the error with respect to the field, 180 degrees.
   * If none of the frames of one camera can be stacked, create the co-add with the other one. The file does not include the extension for the missing camera.
   * Close all the figures of the QA plots.
+* Processing of the co-adds:
+  * `coadds-watch` exits with an error if it cannot continue. Previously it stopped working but the process did not exit.
+  * Create the summary files of the night, with the correct exposure numbers, if the tables of some of the co-adds are missing.
+  * `coadd_to_database()` uses the exposure number in the name of the file if it is not provided, and fails if there is none, instead of deleting all the data of the telescope.
+  * Create the directory for the reprocessed guider files if it does not exist.
 
 ### ⚙️ Engineering
 

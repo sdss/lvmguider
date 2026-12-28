@@ -241,21 +241,49 @@ def process_all_spec_frames(
             gs_paths += paths
             spec_nos += [spec_no] * len(paths)
 
-        g_fs = [pp.with_name(pp.stem + "_guiderdata.parquet") for pp in gs_paths]
-        g_fs = [path for path in g_fs if path.exists()]
-        if len(g_fs) > 0:
-            base_path = g_fs[0].parent
-            outpath = base_path / f"lvm.guider.mjd_{sjd}_guiderdata.parquet"
-            log.info(f"Saving MJD summary file to {outpath!s}")
-            create_summary_file(g_fs, outpath, list(spec_nos))
+        for table in ["guiderdata", "frames"]:
+            files, framenos = get_coadd_tables(gs_paths, spec_nos, table)
+            if len(files) > 0:
+                outpath = files[0].parent / f"lvm.guider.mjd_{sjd}_{table}.parquet"
+                log.info(f"Saving MJD summary file to {outpath!s}")
+                create_summary_file(files, outpath, framenos)
 
-        f_fs = [pp.with_name(pp.stem + "_frames.parquet") for pp in gs_paths]
-        f_fs = [path for path in f_fs if path.exists()]
-        if len(f_fs) > 0:
-            base_path = f_fs[0].parent
-            outpath = base_path / f"lvm.guider.mjd_{sjd}_frames.parquet"
-            log.info(f"Saving MJD summary file to {outpath!s}")
-            create_summary_file(f_fs, outpath, list(spec_nos))
+
+def get_coadd_tables(
+    coadd_files: Sequence[pathlib.Path],
+    spec_framenos: Sequence[int],
+    table: str,
+) -> tuple[list[pathlib.Path], list[int]]:
+    """Returns the tables of a list of co-adds, skipping those that do not exist.
+
+    Parameters
+    ----------
+    coadd_files
+        The co-added files.
+    spec_framenos
+        The spectrograph frame number of each file.
+    table
+        The type of table, ``frames`` or ``guiderdata``.
+
+    Returns
+    -------
+    tables
+        The paths to the tables that exist, and their spectrograph frame numbers.
+
+    """
+
+    files: list[pathlib.Path] = []
+    framenos: list[int] = []
+
+    for coadd_file, frameno in zip(coadd_files, spec_framenos, strict=True):
+        file = coadd_file.with_name(f"{coadd_file.stem}_{table}.parquet")
+        if file.exists():
+            files.append(file)
+            framenos.append(frameno)
+        else:
+            log.warning(f"Cannot find table {file!s}. Skipping it in the summary.")
+
+    return files, framenos
 
 
 def coadd_telescope(
@@ -1347,6 +1375,8 @@ def reprocess_legacy_guider_frame(
 
     log.warning(f"{log_h} using legacy proc- file {proc_file!s}.")
 
+    guider_file.parent.mkdir(parents=True, exist_ok=True)
+
     proc = dict(fits.getheader(proc_file, "ASTROMETRY"))
 
     gdata_header = header_from_model("GUIDERDATA_HEADER")
@@ -1469,11 +1499,14 @@ def watch_for_files(base_path: str = "/data/spectro"):
                 log.info(f"Watching directory {base_path}/{sjd}")
 
     except KeyboardInterrupt:
-        observer.stop()
+        pass
     except Exception as err:
-        print(err)
-
-    observer.join()
+        log.error(f"Error found while watching for files: {err}")
+        raise
+    finally:
+        # Otherwise the thread of the observer prevents the process from exiting.
+        observer.stop()
+        observer.join()
 
 
 class SpecPatternEventHandler(PatternMatchingEventHandler):
@@ -1539,11 +1572,11 @@ class SpecPatternEventHandler(PatternMatchingEventHandler):
             parent_coadds = outpaths[0].parent
 
             for table in ["frames", "guiderdata"]:
-                cfs = parent_coadds.glob("lvm.*.coadd*.fits")
-                tfs = [pp.with_name(pp.stem + f"_{table}.parquet") for pp in cfs]
-                spec_nos = [int(ff.name.split("_")[-2][1:]) for ff in tfs]
+                cfs = list(parent_coadds.glob("lvm.*.coadd*.fits"))
+                spec_nos = [int(ff.stem.split("_")[-1][1:]) for ff in cfs]
+                tfs, spec_nos = get_coadd_tables(cfs, spec_nos, table)
 
-                if len(spec_nos) > 0:
+                if len(tfs) > 0:
                     create_summary_file(
                         tfs,
                         parent_coadds / f"lvm.guider.mjd_{sjd}_{table}.parquet",
@@ -1565,7 +1598,26 @@ def coadd_to_database(
     exposure_no: int | None = None,
     **db_connection_params,
 ):
-    """Loads the co-add data into the databse."""
+    """Loads the co-add data into the database.
+
+    Replaces the existing data for the same telescope and exposure.
+
+    Parameters
+    ----------
+    coadd_file
+        The path to the global co-added file.
+    exposure_no
+        The spectrograph exposure number. If not provided, it is determined from the
+        name of the file.
+    db_connection_params
+        Connection parameters to pass to `.dataframe_to_database`.
+
+    Raises
+    ------
+    ValueError
+        If the exposure number is not provided and is not in the name of the file.
+
+    """
 
     coadd_file = pathlib.Path(coadd_file)
 
@@ -1574,12 +1626,16 @@ def coadd_to_database(
     if not coadd_file.exists():
         raise RuntimeError(f"Cannot find co-add file {coadd_file}")
 
+    if exposure_no is None:
+        match = re.search(r"\.coadd_s([0-9]+)$", coadd_file.stem)
+        if match is None:
+            raise ValueError(f"Cannot determine the exposure number of {coadd_file!s}.")
+        exposure_no = int(match.group(1))
+
     global_h = fits.getheader(coadd_file, "GLOBAL")
     sjd = global_h["MJD"]
 
-    delete_columns: list[str] = ["telescope"]
-    if exposure_no is not None:
-        delete_columns.append("exposure_no")
+    delete_columns = ["telescope", "exposure_no"]
 
     # Load global coadd data.
     log.debug("Loading coadd data to database.")
@@ -1619,8 +1675,7 @@ def coadd_to_database(
     try:
         row = {card: global_h[card] for card in cards}
         row["telescope"] = global_h["TELESCOP"]
-        if exposure_no:
-            row["exposure_no"] = exposure_no
+        row["exposure_no"] = exposure_no
 
         table_name = config["database"]["guider_coadd_table"]
         dataframe_to_database(
@@ -1638,8 +1693,7 @@ def coadd_to_database(
         log.debug("Loading guider frames to database.")
         try:
             guider_frames = polars.read_parquet(guider_frames_file)
-            if exposure_no:
-                guider_frames = guider_frames.with_columns(exposure_no=exposure_no)
+            guider_frames = guider_frames.with_columns(exposure_no=exposure_no)
             if len(guider_frames) > 0:
                 guider_frames = guider_frames.with_columns(mjd=sjd)
                 table_name = config["database"]["guider_frame_table"]

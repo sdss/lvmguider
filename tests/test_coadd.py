@@ -27,7 +27,6 @@ from lvmguider import coadd, plotting
 from lvmguider.dataclasses import CoAdd_CameraSolution, GlobalSolution
 from lvmguider.tools import get_dark_subtracted_data
 
-from .markers import bug
 from .simulation import SJD, Sky
 
 
@@ -384,7 +383,6 @@ def write_table(
     return file
 
 
-@bug("the exposure numbers are not aligned with the tables if one is missing")
 def test_process_all_missing_table(tmp_path: pathlib.Path, monkeypatch):
     for exposure_no in [1, 2]:
         write_table(tmp_path, exposure_no, [exposure_no])
@@ -463,13 +461,26 @@ def test_coadd_to_database_errors(coadded, tmp_path, database, logs: list[str]):
     assert "Cannot find guider frames file" in logs[-1]
 
 
-@bug("without an exposure number all the co-adds of the telescope are deleted")
 def test_coadd_to_database_no_exposure(coadded, database: SimulatedDatabase):
     file = coadded[0] / f"{COADD}.fits"
     coadd.coadd_to_database(file, exposure_no=1)
     coadd.coadd_to_database(file)
 
-    assert len(database.table("lvmopsdb.guider_coadd")) == 2
+    # The number is in the name of the file.
+    coadds = database.table("lvmopsdb.guider_coadd")
+    assert sorted(coadds["exposure_no"]) == [1, 12345]
+    frames = database.table("lvmopsdb.guider_frame")
+    assert set(frames["exposure_no"]) == {1, 12345}
+
+
+def test_coadd_to_database_unknown_exposure(database, tmp_path: pathlib.Path):
+    file = tmp_path / "lvm.sci.coadd_00000001_00000006.fits"
+    file.touch()
+
+    with pytest.raises(ValueError, match="Cannot determine the exposure number"):
+        coadd.coadd_to_database(file)
+
+    assert database.connections == []
 
 
 def make_old(file: pathlib.Path):
@@ -572,7 +583,6 @@ def test_reprocess_legacy_guider_frame(legacy: pathlib.Path):
     assert coadd.reprocess_legacy_guider_frame(legacy, 6, "sci") == path
 
 
-@bug("the directory for the reprocessed files is not created")
 def test_reprocess_legacy_guider_frame_directory(legacy: pathlib.Path):
     coadd.reprocess_legacy_guider_frame(legacy, 6, "sci")
 
@@ -644,9 +654,13 @@ def test_watch_for_files(watch, data_path: pathlib.Path):
     assert (data_path / "agcam" / str(SJD) / "coadds").exists()
 
 
-@bug("after an error the process waits forever for an observer that was not stopped")
-def test_watch_for_files_error(watch):
-    assert watch(RuntimeError).stopped
+def test_watch_for_files_error(watch, logs: list[str]):
+    with pytest.raises(RuntimeError):
+        watch(RuntimeError("bad directory"))
+
+    observer: Any = coadd.PollingObserver(timeout=5)
+    assert observer.stopped and observer.joined
+    assert any("bad directory" in message for message in logs)
 
 
 @pytest.fixture()
@@ -711,7 +725,6 @@ def test_event_handler_error(tmp_path: pathlib.Path, monkeypatch, logs: list[str
     assert not handler.lock.locked()
 
 
-@bug("the summary is not created if the table of any of the co-adds is missing")
 def test_event_handler_missing_table(tmp_path: pathlib.Path, processed: list):
     write_table(tmp_path, 4, [1]).with_name(
         "lvm.sci.coadd_s00000004_frames.parquet"
