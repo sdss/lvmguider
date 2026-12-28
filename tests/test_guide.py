@@ -21,8 +21,6 @@ from astropy.io import fits
 
 from lvmguider.maskbits import GuiderStatus
 
-from .markers import bug
-
 
 if TYPE_CHECKING:
     from .simulation import SimulatedDatabase, SimulatedLVM, Sky, SolveField
@@ -442,25 +440,43 @@ async def test_astrometrynet_fails(
     assert header["RAMEAS"] is None
 
 
-@bug("the exposure time does not increase, since the error is reported, not raised")
+def get_exposure_times(lvm: SimulatedLVM) -> list[float]:
+    return [
+        float(command.split()[-1])
+        for command in lvm.commands("agcam")
+        if command.startswith("expose")
+    ]
+
+
 async def test_exposure_time_increases_without_solutions(
     actor, lvm: SimulatedLVM, solve_field: SolveField
 ):
     solve_field.fail()
 
     await actor.invoke_mock_command(GUIDE)
-    await wait_for(lambda: len(lvm.exposure_ends) >= 3)
+    await wait_for(lambda: len(lvm.exposure_ends) >= 6)
     await run(actor, "stop")
 
-    exposure_times = [
-        float(command.split()[-1])
-        for command in lvm.commands("agcam")
-        if command.startswith("expose")
-    ]
-    assert exposure_times[1] > exposure_times[0]
+    first = get_exposure_times(lvm)[0]
+    assert get_exposure_times(lvm)[1] == pytest.approx(first * 1.5, abs=0.1)
+    assert get_exposure_times(lvm)[-1] == 18
 
 
-@bug("the PROCESSING bit remains set after a frame that cannot be solved")
+async def test_exposure_time_restored(actor, lvm: SimulatedLVM, sky: Sky):
+    sky.cloudy = True
+
+    command = await actor.invoke_mock_command(f"{GUIDE} -t 4")
+    await wait_for(lambda: len(lvm.exposure_ends) >= 3)
+    sky.cloudy = False
+    await wait_for(lambda: "Exposure time restored to 4.0 s" in texts(command))
+    n_exposures = len(get_exposure_times(lvm))
+    await wait_for(lambda: len(get_exposure_times(lvm)) > n_exposures)
+    await run(actor, "stop")
+
+    assert get_exposure_times(lvm)[:3] == [4, 6, 9]
+    assert get_exposure_times(lvm)[-1] == 4
+
+
 async def test_status_after_unsolved_frame(actor, solve_field: SolveField):
     solve_field.fail()
 

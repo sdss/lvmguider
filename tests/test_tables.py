@@ -8,10 +8,8 @@
 
 """Tests of the format of the tables, which are read by other products.
 
-The files in ``tests/data`` were created from the same simulated exposure. The one with
-the guider data is from the last version that used ``pandas``, at commit a8d59f8. The
-others were updated when the pixel convention and the precision of the coordinates used
-to match the sources with Gaia were fixed.
+The files in ``tests/data`` were created from the same simulated exposure. They must only
+be updated when a change is intended, after checking the differences in each column.
 
 """
 
@@ -76,11 +74,9 @@ def test_guider_data(coadded):
     data = polars.read_parquet(coadded[0] / name)
     reference = read_reference(name)
 
-    # The time to solve is not simulated. The offsets that are exactly zero were null.
-    offsets = polars.col("dec_off", "axis1_off")
+    # The time to solve is not simulated.
     assert_same(
-        data.with_columns(solve_time=None),
-        reference.with_columns(offsets.fill_null(0), solve_time=None),
+        data.with_columns(solve_time=None), reference.with_columns(solve_time=None)
     )
 
 

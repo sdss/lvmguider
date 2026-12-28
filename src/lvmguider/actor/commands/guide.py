@@ -13,7 +13,6 @@ import asyncio
 from typing import TYPE_CHECKING
 
 import click
-import numpy
 
 from lvmguider.actor import lvmguider_parser
 from lvmguider.guider import CriticalGuiderError, Guider
@@ -23,6 +22,7 @@ from lvmguider.tools import wait_until_cameras_are_idle
 
 if TYPE_CHECKING:
     from lvmguider.actor import GuiderCommand
+    from lvmguider.dataclasses import GuiderSolution
 
 
 __all__ = ["guide"]
@@ -86,6 +86,7 @@ async def guide(
 
     actor = command.actor
     MAX_EXPTIME: float = 18
+    requested_exposure_time = exposure_time
 
     if actor.status & GuiderStatus.NON_IDLE:
         return command.fail("Guider is not idle. Stop the guide loop.")
@@ -107,14 +108,16 @@ async def guide(
     guider.revert_to_acquisition()
 
     while True:
+        solution: GuiderSolution | None = None
+
         try:
-            actor.guide_task = asyncio.create_task(
+            actor.guide_task = guide_task = asyncio.create_task(
                 guider.guide_one(
                     exposure_time,
                     guide_tolerance=guide_tolerance,
                 )
             )
-            await actor.guide_task
+            solution = await guide_task
         except CriticalGuiderError as err:
             command.actor.status = GuiderStatus.IDLE | GuiderStatus.FAILED
             return command.fail(f"Stopping the guide loop due to critical error: {err}")
@@ -124,13 +127,20 @@ async def guide(
         except Exception as err:
             command.actor.status |= GuiderStatus.FAILED
             command.warning(f"Failed guiding with error: {err}")
-            if "No solutions found" in str(err) and exposure_time < MAX_EXPTIME:
-                exposure_time = numpy.clip(exposure_time * 1.5, 1, MAX_EXPTIME)
-                exposure_time = numpy.round(exposure_time, 1)
-                command.warning(f"Exposure time increased to {exposure_time:.1f} s")
 
         if is_stopping(command) or one:
             break
+
+        # Expose for longer while the frames cannot be solved.
+        if solution is None:
+            pass
+        elif solution.n_cameras_solved > 0:
+            if exposure_time != requested_exposure_time:
+                exposure_time = requested_exposure_time
+                command.info(f"Exposure time restored to {exposure_time:.1f} s")
+        elif exposure_time < MAX_EXPTIME:
+            exposure_time = round(min(max(exposure_time * 1.5, 1), MAX_EXPTIME), 1)
+            command.warning(f"Exposure time increased to {exposure_time:.1f} s")
 
         if sleep:
             actor.status |= GuiderStatus.WAITING

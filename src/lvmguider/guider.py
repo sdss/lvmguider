@@ -177,7 +177,7 @@ class Guider:
         exposure_time: float = 5.0,
         force_astrometry_net: bool = False,
         guide_tolerance: float | None = None,
-    ):
+    ) -> GuiderSolution:
         """Performs one guide iteration.
 
         This is the main routine that executes one acquisition or guide iteration.
@@ -210,6 +210,11 @@ class Guider:
             The separation between field RA/Dec and measured pointing at which
             to consider than acquisition has been completed and guiding begins.
             If `None`, defaults to the configuration file value.
+
+        Returns
+        -------
+        solution
+            The guider solution, which may not be solved.
 
         """
 
@@ -299,8 +304,9 @@ class Guider:
 
         if not guider_solution.solved:
             await self.update_fits(guider_solution)
+            self.command.actor.status &= ~GuiderStatus.PROCESSING
             self.revert_to_acquisition()
-            return
+            return guider_solution
 
         # Calculate the correction and apply PID loop.
         corr_motax = numpy.array(offset_motax)  # In motor axes
@@ -381,6 +387,8 @@ class Guider:
             await self.update_fits(guider_solution)
 
             self.n_iteration += 1
+
+        return guider_solution
 
     def _should_guide_in_rot(self):
         """Returns whether we should guide in rotation."""
@@ -729,7 +737,7 @@ class Guider:
 
         gheader["GUIDERV"] = __version__
         gheader["TELESCOP"] = self.telescope
-        gheader["GUIDMODE"] = "guide" if self.is_guiding() else "acquisition"
+        gheader["GUIDMODE"] = guider_solution.guide_mode
         gheader["MJD"] = get_sjd("LCO")
         gheader["DATE"] = Time.now().isot
         gheader["FRAMENO"] = guider_solution.frameno

@@ -29,6 +29,10 @@
 * The columns with the fits to the marginal distributions of the sources (`x1`, `xstd`, `xrms`, `xfitvalid`, and the same for `y`) had the values for the other axis, and the centres were wrong. The FWHM is not affected.
 * A `guide` command that is rejected does not replace the guider that is running. Previously, commands such as `corrections` or `reset-pixel` stopped having an effect on the guide loop.
 * The guider does not remain set if the cameras fail before the guide loop starts, so commands such as `corrections` fail, as they do when the guider is not running. They also fail while the `guide` command is waiting for the cameras to be idle.
+* Guide loop:
+  * Increase the exposure time, up to 18 seconds, while the frames cannot be solved. It goes back to the requested exposure time when a frame is solved.
+  * Do not leave the `PROCESSING` bit set in the status after a frame that cannot be solved.
+  * `GUIDMODE` in the `lvm.guider` files is the mode with which the frame was solved, not the one after it. The frame that completes the acquisition is now `acquisition`, and is not included in the statistics of the co-adds that use only guide frames.
 
 ### ⚙️ Engineering
 

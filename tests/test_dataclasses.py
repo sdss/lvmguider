@@ -27,7 +27,6 @@ from lvmguider.dataclasses import (
 )
 from lvmguider.guider import Guider
 
-from .markers import bug
 from .simulation import tan_wcs
 
 
@@ -124,7 +123,6 @@ async def test_open_guider_solve_time(guided: GuiderSolution, lvm: SimulatedLVM)
     assert solution.solve_time == pytest.approx(guided.solve_time)
 
 
-@bug("the mode in the file is the one after the frame, not the one used to solve it")
 async def test_guide_mode_in_file(command: Any, lvm: SimulatedLVM):
     guider = Guider(command, (85, -50, 0))
     guider.revert_to_acquisition()
