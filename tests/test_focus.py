@@ -71,7 +71,7 @@ def create_data(
     )
 
 
-@pytest.mark.parametrize("fit_method", ["spline", "parabola"])
+@pytest.mark.parametrize("fit_method", ["binned-parabola", "spline", "parabola"])
 async def test_focus(command: Any, lvm: SimulatedLVM, sky: Sky, fit_method: str):
     sky.best_focus = 35.12
 
@@ -124,7 +124,7 @@ async def test_focus_number_of_steps(command: Any, lvm: SimulatedLVM, guess: flo
     assert len(command.get("focus_point")) == 7
 
 
-@pytest.mark.parametrize("fit_method", ["spline", "parabola"])
+@pytest.mark.parametrize("fit_method", ["binned-parabola", "spline", "parabola"])
 async def test_focus_outside_range(
     command: Any, lvm: SimulatedLVM, sky: Sky, fit_method: str
 ):
@@ -292,7 +292,7 @@ async def test_get_from_temperature(command: Any):
 FOCUS = [34.4, 34.6, 34.8, 35.0, 35.2, 35.4, 35.6]
 
 
-@pytest.mark.parametrize("fit_method", ["spline", "parabola"])
+@pytest.mark.parametrize("fit_method", ["binned-parabola", "spline", "parabola"])
 def test_fit_focus(fit_method: str):
     fwhm = [2 * (focus - 35.1) ** 2 + 1.2 for focus in FOCUS]
     fit = Focuser("sci").fit_focus(create_data(FOCUS, fwhm), fit_method)
@@ -304,7 +304,7 @@ def test_fit_focus(fit_method: str):
 
 
 @pytest.mark.parametrize("best", [34.0, 36.0])
-@pytest.mark.parametrize("fit_method", ["spline", "parabola"])
+@pytest.mark.parametrize("fit_method", ["binned-parabola", "spline", "parabola"])
 def test_fit_focus_out_of_range(fit_method: str, best: float):
     fwhm = [2 * (focus - best) ** 2 + 1.2 for focus in FOCUS]
     fit = Focuser("sci").fit_focus(create_data(FOCUS, fwhm), fit_method)
@@ -324,20 +324,66 @@ def test_fit_focus_inverted_parabola():
         Focuser("sci").fit_focus(create_data(FOCUS, fwhm), "parabola")
 
 
-def test_fit_focus_three_points():
-    fit = Focuser("sci").fit_focus(create_data([34.8, 35, 35.2], [1.5, 1.2, 1.5]))
+def test_fit_focus_binned_parabola_uses_percentile():
+    """The fit uses the 25th percentile of the FWHM at each focus position."""
+
+    fwhm = [2 * (focus - 35.1) ** 2 + 1.2 for focus in FOCUS]
+    data = polars.concat(
+        [
+            create_data(FOCUS, fwhm, n_sources=8),
+            create_data(FOCUS[-1:], [30.0], n_sources=1),  # An outlier
+        ]
+    )
+
+    fit = Focuser("sci").fit_focus(data, "binned-parabola")
+
+    assert fit["xmin"] == pytest.approx(35.1, abs=0.03)
+    assert fit["ymin"] == pytest.approx(1.2, abs=0.03)
+
+
+@pytest.mark.parametrize("best, end", [(34.0, FOCUS[0]), (36.0, FOCUS[-1])])
+@pytest.mark.parametrize("curvature", [2, -0.5])
+def test_fit_focus_binned_parabola_does_not_extrapolate(
+    best: float, end: float, curvature: float
+):
+    """The focuser may move to this position, so it cannot be out of the sweep."""
+
+    if curvature > 0:
+        fwhm = [curvature * (focus - best) ** 2 + 1.2 for focus in FOCUS]
+    else:  # One side of a curve without a minimum, lowest towards the best focus.
+        peak = 70 - best
+        fwhm = [curvature * (focus - peak) ** 2 + 5 for focus in FOCUS]
+
+    fit = Focuser("sci").fit_focus(create_data(FOCUS, fwhm), "binned-parabola")
+
+    assert fit["xmin"] == pytest.approx(end)
+    assert not fit["in_range"]
+
+
+def test_fit_focus_binned_parabola_two_points():
+    with pytest.raises(ValueError, match="Insufficient number of focus points"):
+        Focuser("sci").fit_focus(create_data([35, 35.2], [1.5, 1.2]), "binned-parabola")
+
+
+@pytest.mark.parametrize("fit_method", ["binned-parabola", "spline"])
+def test_fit_focus_three_points(fit_method: str):
+    data = create_data([34.8, 35, 35.2], [1.5, 1.2, 1.5])
+    fit = Focuser("sci").fit_focus(data, fit_method)
 
     assert fit["xmin"] == pytest.approx(35, abs=0.05)
 
 
-def test_fit_focus_one_star():
+@pytest.mark.parametrize("fit_method", ["binned-parabola", "spline"])
+def test_fit_focus_one_star(fit_method: str):
     fwhm = [2 * (focus - 35.1) ** 2 + 1.2 for focus in FOCUS]
-    fit = Focuser("sci").fit_focus(create_data(FOCUS, fwhm, n_sources=1))
+    data = create_data(FOCUS, fwhm, n_sources=1)
+    fit = Focuser("sci").fit_focus(data, fit_method)
 
     assert fit["xmin"] == pytest.approx(35.1, abs=0.05)
 
 
-def test_fit_focus_one_star_last_point():
+@pytest.mark.parametrize("fit_method", ["binned-parabola", "spline"])
+def test_fit_focus_one_star_last_point(fit_method: str):
     """The points with a single star do not have a standard deviation."""
 
     fwhm = [2 * (focus - 35.1) ** 2 + 1.2 for focus in FOCUS]
@@ -345,7 +391,7 @@ def test_fit_focus_one_star_last_point():
     last = data.filter(polars.col("dt") == FOCUS[-1]).head(1)
     data = polars.concat([data.filter(polars.col("dt") < FOCUS[-1]), last])
 
-    fit = Focuser("sci").fit_focus(data)
+    fit = Focuser("sci").fit_focus(data, fit_method)
 
     assert fit["xmin"] == pytest.approx(35.1, abs=0.05)
     assert fit["R2"] > 0.99
@@ -385,7 +431,31 @@ async def test_focus_command(actor, lvm: SimulatedLVM, sky: Sky):
     assert command.status.did_succeed
     assert positions(lvm)[:5] == pytest.approx([34.4, 34.7, 35, 35.3, 35.6])
     assert values(command, "best_focus")[0]["focus"] == pytest.approx(35.1, abs=0.1)
+    assert values(command, "best_focus")[0]["fit_method"] == "binned-parabola"
     await wait_for_plots()
+
+
+async def test_focus_command_fit_method(actor, lvm: SimulatedLVM, sky: Sky):
+    """The default method is in the configuration, but the option has priority."""
+
+    actor.config["focus"]["fit_method"] = "spline"
+
+    command = await run(actor, "focus --guess 35 -t 2")
+    assert values(command, "best_focus")[0]["fit_method"] == "spline"
+
+    command = await run(actor, "focus --guess 35 -t 2 --fit-method parabola")
+    assert values(command, "best_focus")[0]["fit_method"] == "parabola"
+
+    await wait_for_plots()
+
+
+async def test_focus_command_bad_config(actor, lvm: SimulatedLVM):
+    actor.config["focus"]["fit_method"] = "other"
+
+    command = await run(actor, "focus --guess 35")
+
+    assert command.status.did_fail
+    assert positions(lvm) == []
 
 
 async def test_focus_command_fails(actor, lvm: SimulatedLVM):

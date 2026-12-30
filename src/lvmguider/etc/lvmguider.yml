@@ -45,6 +45,10 @@ astrometrynet:
   pixel_scale_hi: 1.1
   radius: 3.0
 
+# Method used to fit the focus sweeps: binned-parabola, spline, or parabola.
+focus:
+  fit_method: binned-parabola
+
 offset:
   axis_error: 1.0
   timeout:

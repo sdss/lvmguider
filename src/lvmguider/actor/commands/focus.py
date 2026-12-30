@@ -17,7 +17,7 @@ import click
 
 from lvmguider.actor import lvmguider_parser
 from lvmguider.actor.actor import ReferenceFocus
-from lvmguider.focus import Focuser
+from lvmguider.focus import FIT_METHODS, Focuser
 from lvmguider.tools import wait_until_cameras_are_idle
 
 
@@ -32,9 +32,10 @@ __all__ = ["focus"]
 @click.option(
     "-m",
     "--fit-method",
-    type=click.Choice(["parabola", "spline"], case_sensitive=False),
-    default="spline",
-    help="The method used to fitting the data, either parabola or spline.",
+    type=click.Choice(FIT_METHODS, case_sensitive=False),
+    help="The method used to fit the data: a parabola or a spline fitted to the FWHM "
+    "at each focus position (binned-parabola, spline), or a parabola fitted to all "
+    "the sources (parabola). Defaults to focus.fit_method in the configuration.",
 )
 @click.option(
     "-g",
@@ -66,13 +67,20 @@ __all__ = ["focus"]
 )
 async def focus(
     command: GuiderCommand,
-    fit_method: str = "spline",
+    fit_method: str | None = None,
     guess: float | None = None,
     step_size: float = 0.5,
     steps: int = 7,
     exposure_time: float = 10,
 ):
     """Performs a focus sweep."""
+
+    if fit_method is None:
+        fit_method = command.actor.config["focus.fit_method"]
+
+        # Check it now. Otherwise it would only fail at the end of the sweep.
+        if fit_method not in FIT_METHODS:
+            return command.fail(f"Invalid focus.fit_method {fit_method!r} in config.")
 
     await wait_until_cameras_are_idle(command)
 

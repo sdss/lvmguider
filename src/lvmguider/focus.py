@@ -31,6 +31,9 @@ if TYPE_CHECKING:
     from lvmguider.actor import GuiderCommand
 
 
+FIT_METHODS = ("binned-parabola", "parabola", "spline")
+
+
 def fit_parabola(x_arr: list[float], y_arr: list[float], y_err: list[float]):
     """Fits a parabola to the data."""
 
@@ -78,7 +81,7 @@ class Focuser:
         step_size: float = 0.2,
         steps: int = 7,
         exposure_time: float = 5.0,
-        fit_method="spline",
+        fit_method="binned-parabola",
         plot: bool = True,
         plot_dir: str = "qa/focus",
         require_best_to_be_in_range: bool = True,
@@ -100,9 +103,11 @@ class Focuser:
         exposure_time
             The exposure time for each AG frame.
         fit_method
-            The method used to fit the data. Either ``'parabola'`` for a second
-            order polynomial fit, or ``'spline'`` to fit a univariate spline
-            to the data.
+            The method used to fit the data. One of ``'binned-parabola'`` for a
+            second order polynomial fit to the FWHM (25th percentile) at each
+            focus position, ``'spline'`` to fit a univariate spline to the same
+            values, or ``'parabola'`` for a second order polynomial fit to all
+            the individual sources.
         plot
             Whether to produce focus plots. The plots are saved asynchronously
             and this method may return before the plots are available.
@@ -354,13 +359,13 @@ class Focuser:
     def fit_focus(
         self,
         sources: polars.DataFrame,
-        fit_method: str = "spline",
+        fit_method: str = "binned-parabola",
     ) -> dict[str, Any]:
         """Fits the data and returns the best focus and measured FWHM.
 
         The output includes ``in_range``, which is false if the best focus is outside
-        the range of the data. The spline is not extrapolated, so in that case the
-        minimum is at one of the ends.
+        the range of the data. The spline and the binned parabola are not extrapolated,
+        so in that case the minimum is at one of the ends.
 
         """
 
@@ -387,6 +392,41 @@ class Focuser:
             return {
                 "xmin": xmin,
                 "ymin": ymin,
+                "R2": R2,
+                "in_range": in_range,
+                "coeffs": [a, b, c],
+            }
+
+        elif fit_method == "binned-parabola":
+            fwhm = (
+                sources_valid.group_by("dt")
+                .agg(polars.col("fwhm").quantile(0.25, "linear"))
+                .sort("dt")
+            )
+
+            if len(fwhm) < 3:
+                raise ValueError("Insufficient number of focus points.")
+
+            x = fwhm["dt"].to_numpy().astype(numpy.float64)
+            y = fwhm["fwhm"].to_numpy().astype(numpy.float64)
+
+            # All the points have the same weight.
+            a, b, c, R2 = fit_parabola(x.tolist(), y.tolist(), [1.0] * len(x))
+
+            # The focuser may move to the best focus even if it is out of range, so
+            # do not extrapolate. If the parabola does not have a minimum, the lowest
+            # value in the range is always at one of the ends.
+            vertex = -b / 2 / a if a > 0 else numpy.nan
+            in_range = bool(x[0] < vertex < x[-1])
+
+            if in_range:
+                xmin = vertex
+            else:
+                xmin = min(x[0], x[-1], key=lambda dt: a * dt**2 + b * dt + c)
+
+            return {
+                "xmin": float(xmin),
+                "ymin": float(a * xmin**2 + b * xmin + c),
                 "R2": R2,
                 "in_range": in_range,
                 "coeffs": [a, b, c],
@@ -479,7 +519,7 @@ class Focuser:
 
             xx = numpy.arange(xmin - 0.5, xmax + 0.5, 0.01)
 
-            if fit_method == "parabola":
+            if fit_method in ("parabola", "binned-parabola"):
                 a, b, c = fit_params["coeffs"]
                 yy = a * xx**2 + b * xx + c
 
@@ -531,9 +571,11 @@ class Focuser:
             A list of files to reprocess. They must correspond to a focus
             sweep taken using this telescope.
         fit_method
-            The method used to fit the data. Either ``'parabola'`` for a second
-            order polynomial fit, or ``'spline'`` to fit a univariate spline
-            to the data.
+            The method used to fit the data. One of ``'binned-parabola'`` for a
+            second order polynomial fit to the FWHM (25th percentile) at each
+            focus position, ``'spline'`` to fit a univariate spline to the same
+            values, or ``'parabola'`` for a second order polynomial fit to all
+            the individual sources.
         plot
             Whether to produce focus plots.
         plot_dir

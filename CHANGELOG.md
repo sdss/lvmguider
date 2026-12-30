@@ -6,6 +6,7 @@
 
 * [#49](https://github.com/sdss/lvmguider/pull/49): Read the data model only once, which reduces the time needed to update the files and the database after each exposure.
 * In the guide loop, update the files and the database during the next exposure instead of before it. The guider waits for the updates before it stops. The next exposure starts right after the telescope correction finishes.
+* Focus sweeps now fit by default a parabola to the FWHM at each focus position (`binned-parabola`). In archived sweeps the best focus has about 30% less scatter than with the spline, which is still available. The default method can be changed with `focus.fit_method` in the configuration, and for a single sweep with `--fit-method`.
 
 ### 🔧 Fixed
 
