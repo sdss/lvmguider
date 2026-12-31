@@ -541,9 +541,10 @@ async def test_loop_continues_after_failure(actor, lvm: SimulatedLVM):
     assert "Failed guiding with error: Failed while exposing cameras" in texts(command)
 
 
-async def test_acquire_in_rotation(actor, sky: Sky, lvm: SimulatedLVM):
+@pytest.mark.parametrize("pa_error", [-0.5, -4])
+async def test_acquire_in_rotation(actor, sky: Sky, lvm: SimulatedLVM, pa_error: float):
     actor.config["acquire_in_rot"] = True
-    sky.ra_error, sky.pa_error = 20, -0.5
+    sky.ra_error, sky.pa_error = 20, pa_error
 
     await start_loop(actor, n_corrections=4)
     await run(actor, "stop")
@@ -554,6 +555,38 @@ async def test_acquire_in_rotation(actor, sky: Sky, lvm: SimulatedLVM):
 
     assert abs(sky.pa_error) < 0.012
     assert abs(sky.ra_error) < 0.5
+
+
+async def test_acquire_in_rotation_negative(actor, sky: Sky, lvm: SimulatedLVM):
+    actor.config["acquire_in_rot"] = True
+    sky.ra_error, sky.pa_error = 20, 0.5
+
+    command = await start_loop(actor, n_corrections=4)
+    await run(actor, "stop")
+
+    assert "Cannot apply negative rotator correction (-0.4" in texts(command)
+    assert not any(name.endswith(".km") for name, _ in lvm.sent)
+
+    # It does not prevent guiding.
+    assert sky.pa_error == 0.5
+    assert abs(sky.ra_error) < 0.5
+
+
+@pytest.mark.parametrize("covered", ["east", "west"])
+async def test_pa_one_camera_solved(actor, sky: Sky, covered: str):
+    sky.covered = {covered}
+    sky.pa_error = -0.5
+
+    command = await run(actor, f"{GUIDE} --one")
+
+    solutions = values(command, "camera_solution")
+    assert {sol["camera"]: sol["solved"] for sol in solutions} == {
+        camera: camera != covered for camera in ["east", "west"]
+    }
+
+    pointing = values(command, "measured_pointing")[0]
+    assert pointing["pa"] == pytest.approx(179.5, abs=0.05)
+    assert pointing["pa_offset"] == pytest.approx(0.5, abs=0.05)
 
 
 @pytest.mark.parametrize("telescope", ["spec"])

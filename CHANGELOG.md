@@ -7,6 +7,8 @@
 * [#49](https://github.com/sdss/lvmguider/pull/49): Read the data model only once, which reduces the time needed to update the files and the database after each exposure.
 * In the guide loop, update the files and the database during the next exposure instead of before it. The guider waits for the updates before it stops. The next exposure starts right after the telescope correction finishes.
 * Focus sweeps now fit by default a parabola to the FWHM at each focus position (`binned-parabola`). In archived sweeps the best focus has about 30% less scatter than with the spline, which is still available. The default method can be changed with `focus.fit_method` in the configuration, and for a single sweep with `--fit-method`.
+* Warn during acquisition if the position angle of the field cannot be corrected because it requires a negative rotation of the k-mirror. Previously it was only output as a debug message.
+* Increase the maximum rotation correction (`max_rot_correction`) from 3 to 5 degrees. With larger errors the guider does not finish the acquisition.
 
 ### 🔧 Fixed
 
@@ -27,6 +29,7 @@
 * If a focus sweep fails or is cancelled, move the focuser back to its position before the sweep. The sweep does not start if that position cannot be read.
 * The position angle of a field that is not rotated is 0, not 360.
 * Use the same pixel convention for all the astrometric solutions of the cameras. The WCS from astrometry.net was shifted by 1.5 pixels in each axis, and the positions of the Gaia sources by half a pixel, so some sources were not matched. The pointing measured with the full frame is not affected.
+* Measure the position angle at the centre of the field, instead of at the centre of the matched sources. If only one camera was solved the position angle was wrong by about 0.5 degrees times the tangent of the declination, and so was the correction applied to the k-mirror. The global co-adds are also fixed (`PAMEAS` and `WARNPA`).
 * Use double precision for the Gaia coordinates with which the WCS is fitted. The type of the `ra_epoch` and `dec_epoch` columns in the tables of sources is now `Float64`.
 * The columns with the fits to the marginal distributions of the sources (`x1`, `xstd`, `xrms`, `xfitvalid`, and the same for `y`) had the values for the other axis, and the centres were wrong. The FWHM is not affected.
 * A `guide` command that is rejected does not replace the guider that is running. Previously, commands such as `corrections` or `reset-pixel` stopped having an effect on the guide loop.

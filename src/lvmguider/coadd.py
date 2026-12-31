@@ -68,6 +68,7 @@ from lvmguider.tools import (
 )
 from lvmguider.transformations import (
     get_crota2,
+    get_pixel_pa,
     match_with_gaia,
     solve_camera_with_astrometrynet,
     wcs_from_gaia,
@@ -1442,7 +1443,8 @@ def reprocess_legacy_guider_frame(
     if wcs is not None:
         gdata_header.extend(wcs.to_header())
 
-        gdata_header["PAMEAS"] = nan_or_none(get_crota2(wcs), 4)
+        pa = get_pixel_pa(wcs, config["xz_full_frame"])
+        gdata_header["PAMEAS"] = nan_or_none(pa, 4)
         gdata_header["ZEROPT"] = nan_or_none(median_or_nan(sources_concat["zp"]), 3)
         gdata_header["SOLVED"] = True
 

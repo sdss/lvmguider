@@ -178,6 +178,9 @@ class Sky:
         #: Do not show any star, as when it is cloudy.
         self.cloudy: bool = False
 
+        #: Cameras that do not show any star, even if it is not cloudy.
+        self.covered: set[str] = set()
+
     @property
     def cameras(self) -> list[str]:
         """The cameras of the telescope."""
@@ -273,6 +276,11 @@ class Sky:
         coords = self.stars.select("ra", "dec").to_numpy()
         return self.camera_wcs(camera).wcs_world2pix(coords, 0)
 
+    def is_cloudy(self, camera: str) -> bool:
+        """Whether a camera does not show any star."""
+
+        return self.cloudy or camera in self.covered
+
     def flux(self) -> numpy.ndarray:
         """Counts per second of each star, for a zero point of ``ZERO_POINT``."""
 
@@ -284,7 +292,7 @@ class Sky:
 
         image = 500 + self.rng.normal(0, 5, AG_SHAPE)
 
-        if not self.cloudy:
+        if not self.is_cloudy(camera):
             sigma = self.sigma()
             half = int(6 * sigma) + 1
             for (x, y), flux in zip(self.pixels(camera), self.flux(), strict=True):
@@ -528,7 +536,7 @@ class SimulatedLVM:
         ).writeto(file, overwrite=True)
 
         # The solution that astrometry.net will return.
-        if not self.sky.cloudy:
+        if not self.sky.is_cloudy(camera):
             SolveField.save_solution(self.path, name, self.sky.camera_wcs(camera))
 
         return file

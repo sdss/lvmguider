@@ -19,7 +19,7 @@ acquire_in_rot: false
 guide_in_rot: false
 has_kmirror: true
 min_rot_correction: 0.01
-max_rot_correction: 3
+max_rot_correction: 5
 
 guide_tolerance: 1
 pa_tolerance: 0.012

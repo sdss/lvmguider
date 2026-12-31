@@ -38,7 +38,7 @@ def rot_config(mocker: MockerFixture):
         "acquire_in_rot": True,
         "guide_in_rot": True,
         "min_rot_correction": 0.01,
-        "max_rot_correction": 3,
+        "max_rot_correction": 5,
         "pa_tolerance": 0.012,
         "guide_tolerance": 1,
         "revert_to_acquistion_threshold": 2,
@@ -117,13 +117,38 @@ def test_should_guide_in_rot(
     assert guider._should_guide_in_rot() is expected
 
 
-@pytest.mark.parametrize("off_rot", [-1.0, 0.0, 0.005, 5.0, numpy.nan])
+@pytest.mark.parametrize("off_rot", [-1.0, 0.0, 0.005, 5.5, numpy.nan])
 async def test_rotation_not_applied(guider: Guider, off_rot: float):
     _, motax, rot = await guider.offset_telescope(1, 2, off_rot, use_motor_axes=True)
 
     assert get_actors(guider) == [PWI]
     assert motax.tolist() == [1, 2]
     assert rot == 0.0
+
+
+@pytest.mark.parametrize(
+    "off_rot,status,warns",
+    [
+        (-0.5, ACQUIRING, True),
+        (-0.5, GUIDING, False),
+        (-0.01, ACQUIRING, False),  # Within the tolerance.
+        (0.0, ACQUIRING, False),
+    ],
+)
+async def test_negative_rotation_warning(
+    guider: Guider,
+    off_rot: float,
+    status: GuiderStatus,
+    warns: bool,
+):
+    guider.command.actor.status = status
+
+    await guider.offset_telescope(1, 2, off_rot, use_motor_axes=True)
+
+    command: Any = guider.command
+    assert command.warning.called is warns
+    assert command.debug.called is not warns
+    assert get_actors(guider) == [PWI]
 
 
 @pytest.mark.parametrize("status", [ACQUIRING, GUIDING])

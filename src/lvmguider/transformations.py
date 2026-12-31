@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import datetime
 import pathlib
+from collections.abc import Sequence
 
 from typing import Any
 
 import numpy
+import numpy.typing as npt
 import polars
 from astropy.coordinates import EarthLocation, SkyCoord
 from astropy.time import Time
@@ -462,6 +464,31 @@ def get_crota2(wcs: WCS):
 
     # The second modulo is for tiny negative angles, for which the first returns 360.
     return float(crota2 % 360 % 360)
+
+
+def get_pixel_pa(wcs: WCS, pixel: Sequence[float] | npt.NDArray) -> float:
+    """Determines the rotation of a WCS at a pixel, in degrees, from 0 to 360.
+
+    Follows the same convention as `.get_crota2`, which returns the rotation at the
+    reference coordinates of the WCS (``CRVAL``). The direction of the north changes
+    with the RA so, far from the equator, both can be significantly different if the
+    pixel is not close to the reference.
+
+    Parameters
+    ----------
+    wcs
+        The WCS object.
+    pixel
+        The x and y coordinates of the pixel, with the centre of the first pixel
+        being zero.
+
+    """
+
+    coord = wcs.pixel_to_world(pixel[0], pixel[1])
+    coord_up = wcs.pixel_to_world(pixel[0], pixel[1] + 1)
+
+    # The second modulo is for tiny negative angles, for which the first returns 360.
+    return float(-coord.position_angle(coord_up).deg % 360 % 360)
 
 
 def match_with_gaia(

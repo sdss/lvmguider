@@ -32,7 +32,7 @@ from lvmguider.tools import (
     read_sources,
     to_valid_array,
 )
-from lvmguider.transformations import get_crota2
+from lvmguider.transformations import get_crota2, get_pixel_pa
 
 
 if TYPE_CHECKING:
@@ -93,11 +93,16 @@ class BaseSolution:
         return self.wcs is not None
 
     @property
-    def pa(self):
-        """Returns the position angle from the WCS."""
+    def pa(self) -> float:
+        """Returns the position angle at the central pixel of the full frame.
+
+        With a single camera the WCS is centred on that camera, not on the full
+        frame, and its ``CROTA2`` is not the position angle of the field.
+
+        """
 
         if self.wcs is not None:
-            return get_crota2(self.wcs)
+            return get_pixel_pa(self.wcs, config[self.central_pixel])
 
         return numpy.nan
 
@@ -199,6 +204,15 @@ class CameraSolution(BaseSolution):
             solve_time=solve_time,
             hdul=hdul,
         )
+
+    @property
+    def pa(self) -> float:
+        """Returns the position angle from the WCS of the camera."""
+
+        if self.wcs is not None:
+            return get_crota2(self.wcs)
+
+        return numpy.nan
 
     @property
     def is_focus_sweep(self):
@@ -307,6 +321,15 @@ class GuiderSolution(BaseSolution):
         """Returns the telescope pointing at the full frame pixel from the WCS."""
 
         return get_pointing(self.wcs, self.guide_pixel)
+
+    @property
+    def pa(self) -> float:
+        """Returns the position angle at the full frame pixel from the WCS."""
+
+        if self.wcs is not None:
+            return get_pixel_pa(self.wcs, self.guide_pixel)
+
+        return numpy.nan
 
     @property
     def cameras(self):

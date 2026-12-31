@@ -636,14 +636,21 @@ class Guider:
         max_ax_correction = self.config.get("max_ax_correction", 3600)
 
         min_rot_correction = self.config.get("min_rot_correction", 0.01)
-        max_rot_correction = self.config.get("max_rot_correction", 3)
+        max_rot_correction = self.config.get("max_rot_correction", 5)
 
         telescope = self.command.actor.telescope
 
         # Rotation
         if self._should_guide_in_rot():
             if off_rot <= 0.0:
-                self.command.debug("Cannot apply negative rotator correction.")
+                # Only warn during acquisition to not repeat it in each iteration.
+                if off_rot < -self.pa_tolerance and not self.is_guiding():
+                    self.command.warning(
+                        f"Cannot apply negative rotator correction ({off_rot:.3f} deg). "
+                        "The position angle of the field will not be corrected."
+                    )
+                else:
+                    self.command.debug("Cannot apply negative rotator correction.")
 
             elif abs(off_rot) > max_rot_correction:
                 self.command.warning("Requested rotator correction is too big.")

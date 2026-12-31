@@ -154,6 +154,45 @@ def test_get_crota2_pc_cdelt():
     assert tr.get_crota2(wcs) == pytest.approx(30)
 
 
+@pytest.mark.parametrize("angle", [0, 10, 180, 359])
+def test_get_pixel_pa_reference(angle: float):
+    wcs = tan_wcs(85, -50, angle, (800, 550))
+    pa = tr.get_pixel_pa(wcs, (800, 550))
+
+    assert 0 <= pa < 360
+    assert (pa - tr.get_crota2(wcs) + 180) % 360 - 180 == pytest.approx(0, abs=1e-6)
+
+
+@pytest.mark.parametrize("ra", [0, 85])
+@pytest.mark.parametrize("dec", [-70, -50, 0, 30])
+@pytest.mark.parametrize("cameras", [["east"], ["west"], ["east", "west"]])
+def test_get_pixel_pa_cameras(ra: float, dec: float, cameras: list[str]):
+    """The PA of the full frame does not depend on which cameras are solved."""
+
+    sky = Sky()
+    centre = lvmguider_config["xz_full_frame"]
+    true_wcs = tan_wcs(ra, dec, 180, centre)
+
+    pixels = numpy.concatenate(
+        [sky.camera_to_full_frame(cam, sky.pixels(cam)[:20]) for cam in cameras]
+    )
+    coords = true_wcs.wcs_pix2world(pixels, 0)
+    sources = polars.DataFrame(
+        {
+            "x_ff": pixels[:, 0],
+            "z_ff": pixels[:, 1],
+            "ra_epoch": coords[:, 0],
+            "dec_epoch": coords[:, 1],
+        }
+    )
+
+    wcs = tr.wcs_from_gaia(sources, ["x_ff", "z_ff"])
+    assert tr.get_pixel_pa(wcs, centre) == pytest.approx(180, abs=1e-3)
+
+    if len(cameras) == 1 and dec == -70:
+        assert abs(tr.get_crota2(wcs) - 180) > 1
+
+
 def create_sources(sky: Sky, camera: str = "east") -> tuple[polars.DataFrame, WCS]:
     """Detections for the stars in a camera, and a WCS with which they match."""
 
